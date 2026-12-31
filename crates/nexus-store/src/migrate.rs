@@ -25,6 +25,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: SCHEMA_V3,
     },
+    Migration {
+        version: 4,
+        sql: SCHEMA_V4,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -151,6 +155,32 @@ CREATE TABLE IF NOT EXISTS task_tenants (
     bound_ms   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_task_tenants_tenant ON task_tenants(tenant_id);
+"#;
+
+/// v4：套餐配额与每日用量账本（M3-B）。
+///
+/// - `plan_quotas` 定义套餐日任务数 / 月 token / 月费用上限（`-1` 表示不限）；
+/// - `tenant_usage_daily` 以 `(tenant_id, day, task_code)` 为主键，按任务幂等记账，
+///   任务重复回放或重试不会重复计费；
+/// - 与 `subtasks.result_json` 中的 usage 一致，按任务完成后的 `Usage` 落账。
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS plan_quotas (
+    plan                      TEXT PRIMARY KEY,
+    max_tasks_per_day         INTEGER NOT NULL DEFAULT 20,
+    max_tokens_per_month      INTEGER NOT NULL DEFAULT 200000,
+    max_cost_micros_per_month INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS tenant_usage_daily (
+    tenant_id    TEXT NOT NULL,
+    day          TEXT NOT NULL,
+    task_code    TEXT NOT NULL,
+    tokens_in    INTEGER NOT NULL DEFAULT 0,
+    tokens_out   INTEGER NOT NULL DEFAULT 0,
+    cost_micros  INTEGER NOT NULL DEFAULT 0,
+    recorded_ms  INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, day, task_code)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_daily_tenant_day ON tenant_usage_daily(tenant_id, day);
 "#;
 
 /// 读取当前 schema 版本。

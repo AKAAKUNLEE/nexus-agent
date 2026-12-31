@@ -142,3 +142,13 @@
 | `/api/admin/tokens` | GET / POST | 本租户令牌元数据（不含摘要与明文）/ 为租户内用户签发令牌（201 返回 `raw_token`） |
 | `/api/admin/tokens/revoke` | POST | `{id}` 撤销本租户令牌；跨租户令牌回 403 |
 | `/api/admin/usage` | GET | 本租户用量/成本汇总（`scope:"tenant"`） |
+
+### 套餐配额与计量计费（M3-B）
+
+Schema v4 新增 `plan_quotas(plan, max_tasks_per_day, max_tokens_per_month, max_cost_micros_per_month)`（`-1` 表示不限）与 `tenant_usage_daily(tenant_id, day, task_code, tokens_in, tokens_out, cost_micros, recorded_ms)`（主键 `(tenant_id, day, task_code)`，按任务幂等记账）。
+
+默认套餐：`free` 20 任务/日、20 万 token/月；`pro` 200 任务/日、500 万 token/月；`enterprise` 不限。可通过 `Store::set_quota` 覆盖。
+
+- `POST /api/tasks` 与 `POST /api/bundles` 在 `--multi-tenant` 下先做配额检查，超限回 `402 Payment Required` 与原因（日任务数 / 月 token / 月费用）；随后才 `claim_task_tenant`，避免超限占用任务码。
+- 任务执行完成后，内核工作线程以 `RunOutcome.result.usage` 调用 `record_task_usage` 幂等落账；重复导入/回放不重复计费。
+- `GET /api/admin/billing?period=YYYY-MM`（默认当月，仅 owner/admin）返回 `{scope, tenant_id, plan, period, quota, today, month, entries}`；非法 period 回 400，非管理员 403。

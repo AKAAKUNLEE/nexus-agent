@@ -13,6 +13,7 @@
 - **L4 模型路由**：本地 OpenAI 兼容端点 → BYOK → 平台兜底（默认关闭），SSE + function calling 归一化，失败降级与成本计量。
 - **跨形态任务包**：`TASK-BUNDLE/v1`（任务卡 + 状态 + 子任务结果 + 审计流）支持导出/导入/校验与语义指纹回放。
 - **云端多租户（M3-A）**：schema v3 租户/用户/令牌表、SHA-256 令牌摘要、用户级 Bearer 鉴权、任务与账本按租户隔离、管理员 REST 面（`/api/admin/*`）。
+- **套餐配额与计量计费（M3-B）**：schema v4 `plan_quotas` / `tenant_usage_daily`，日任务数、月 token、月费用配额门禁（超限 402），按任务幂等记账与 `/api/admin/billing` 账单查询。
 
 ## 形态与状态
 
@@ -48,7 +49,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 产物：
 
-- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.1.0_x64-setup.exe`
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.2.0_x64-setup.exe`
 - `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
 
 ## 快速使用

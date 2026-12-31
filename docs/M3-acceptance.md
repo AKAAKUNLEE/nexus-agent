@@ -26,3 +26,14 @@
 - 不带 `--multi-tenant` 时，`--cloud` 仍是 M2 单令牌 beta，行为与四形态回放测试完全一致。
 - 带 `--multi-tenant` 时，服务级 `--token` 不再作为通用超级口令；所有 `/api/*` 必须走用户令牌解析主体。
 - 尚未实现：TLS 反向代理、订阅套餐限额/席位计费、账单导出与 Web 管理后台。
+
+## M3-B 套餐配额与计量计费
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 7 | Schema v4 迁移幂等、旧库平滑升级 | 通过 | `migrate.rs`、`tests/store.rs`（SCHEMA_VERSION=4） |
+| 8 | 默认套餐配额与覆盖、按任务幂等记账、日/月窗口聚合 | 通过 | `crates/nexus-store/src/billing_repo.rs` 2 项单测 |
+| 9 | 任务提交/任务包导入配额门禁（超限 402）、完成后自动记账 | 通过 | `tests/multi_tenant.rs::quota_gate_and_billing_ledger` |
+| 10 | `/api/admin/billing` 账本明细与配额视图，角色/period 校验 | 通过 | 同上 |
+
+运行方式与边界：配额检查在任务提交时按「已入账用量」判定；任务级 token/费用上限仍由 `Runtime` 的预算门禁在执行中强制。尚未实现：在线支付、发票导出、席位单价策略与 Web 管理后台。

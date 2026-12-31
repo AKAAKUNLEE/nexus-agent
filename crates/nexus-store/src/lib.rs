@@ -7,6 +7,7 @@
 
 mod approval_repo;
 mod audit;
+mod billing_repo;
 mod bundle;
 mod checkpoint;
 mod error;
@@ -18,6 +19,10 @@ pub use approval_repo::{
     APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, ApprovalInput, ApprovalRow,
 };
 pub use audit::AuditEntry;
+pub use billing_repo::{
+    PLAN_ENTERPRISE, PLAN_FREE, PLAN_PRO, PlanQuota, UsageEntry, UsageWindow, default_quota,
+    utc_day_month,
+};
 pub use error::{Result, StoreError};
 pub use task_repo::{Session, SubTaskRow, TaskSummary};
 pub use tenant_repo::{

@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nexus_protocol::{Event, PROTOCOL_VERSION, TaskBundle, TaskCard, bundle_fingerprint, validate};
 use nexus_runtime::{ApprovalDecision, ApprovalDecisionSink, Runtime};
-use nexus_store::{AuthPrincipal, Store, ROLE_OWNER};
+use nexus_store::{AuthPrincipal, Store, ROLE_OWNER, utc_day_month};
 use serde_json::{Value, json};
 
 use crate::cli::status_json;
@@ -378,6 +378,7 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -453,6 +454,42 @@ impl Server {
         }
         Ok(self.store.task_tenant(code).map_err(|e| e.to_string())?.as_deref()
             == Some(principal.tenant_id.as_str()))
+    }
+
+    /// M3-B：检查租户套餐配额（日任务数、月 token、月费用）；返回超限原因或 `None`。
+    fn quota_exceeded(&self, principal: &AuthPrincipal) -> Result<Option<String>, String> {
+        let quota = self.store.get_quota(&principal.plan).map_err(|e| e.to_string())?;
+        let (day, month) = utc_day_month();
+        let today = self
+            .store
+            .usage_window(&principal.tenant_id, &day)
+            .map_err(|e| e.to_string())?;
+        if quota.max_tasks_per_day >= 0 && today.tasks >= quota.max_tasks_per_day {
+            return Ok(Some(format!(
+                "daily task quota exceeded ({}/{})",
+                today.tasks, quota.max_tasks_per_day
+            )));
+        }
+        let current = self
+            .store
+            .usage_window(&principal.tenant_id, &month)
+            .map_err(|e| e.to_string())?;
+        let tokens = current.tokens_in.saturating_add(current.tokens_out);
+        if quota.max_tokens_per_month >= 0 && tokens >= quota.max_tokens_per_month {
+            return Ok(Some(format!(
+                "monthly token quota exceeded ({}/{})",
+                tokens, quota.max_tokens_per_month
+            )));
+        }
+        if quota.max_cost_micros_per_month >= 0
+            && current.cost_micros >= quota.max_cost_micros_per_month
+        {
+            return Ok(Some(format!(
+                "monthly cost quota exceeded ({}/{})",
+                current.cost_micros, quota.max_cost_micros_per_month
+            )));
+        }
+        Ok(None)
     }
 
     fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
@@ -704,6 +741,7 @@ impl Server {
                     Err(e) => json_error(stream, 500, &e),
                 }
             }
+            ("GET", "/api/admin/billing") => self.admin_billing(stream, req, principal),
             _ => json_error(stream, 404, "unknown endpoint"),
         }
     }
@@ -722,6 +760,11 @@ impl Server {
             return json_error(stream, 400, &format!("invalid card: {e}"));
         }
         if self.multi_tenant {
+            match self.quota_exceeded(principal) {
+                Ok(None) => {}
+                Ok(Some(reason)) => return json_error(stream, 402, &reason),
+                Err(e) => return json_error(stream, 500, &e),
+            }
             match self.store.claim_task_tenant(&card.code, &principal.tenant_id) {
                 Ok(true) => {}
                 Ok(false) => return json_error(stream, 403, "task code belongs to another tenant"),
@@ -729,15 +772,25 @@ impl Server {
             }
         }
         let code = card.code.clone();
+        let response_code = code.clone();
         let log_code = code.clone();
         let runtime = Arc::clone(&self.runtime);
+        let store = Arc::clone(&self.store);
+        let tenant_id = principal.tenant_id.clone();
+        let multi_tenant = self.multi_tenant;
         let service = self.service;
         std::thread::spawn(move || {
-            if let Err(e) = runtime.run(&card) {
+            let outcome = runtime.run(&card);
+            if multi_tenant && let Ok(outcome) = &outcome {
+                let (day, _) = utc_day_month();
+                if let Err(e) = store.record_task_usage(&tenant_id, &day, &code, &outcome.result.usage) {
+                    eprintln!("[{service}] record usage for {code} failed: {e}");
+                }
+            } else if let Err(e) = &outcome {
                 eprintln!("[{service}] task {log_code} run failed: {e}");
             }
         });
-        write_json(stream, 202, &json!({"ok": true, "code": code, "status": "accepted"}))
+        write_json(stream, 202, &json!({"ok": true, "code": response_code, "status": "accepted"}))
     }
 
     fn respond_approval(
@@ -788,6 +841,11 @@ impl Server {
             Err(e) => return json_error(stream, 400, &format!("invalid bundle json: {e}")),
         };
         if self.multi_tenant {
+            match self.quota_exceeded(principal) {
+                Ok(None) => {}
+                Ok(Some(reason)) => return json_error(stream, 402, &reason),
+                Err(e) => return json_error(stream, 500, &e),
+            }
             match self
                 .store
                 .claim_task_tenant(&bundle.task.code, &principal.tenant_id)
@@ -917,6 +975,51 @@ impl Server {
             Ok(false) => json_error(stream, 404, "token not found"),
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
+    }
+
+    /// M3-B 账单与配额使用率：`?period=YYYY-MM`（默认当月）。
+    fn admin_billing(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let (day, month) = utc_day_month();
+        let period = req.query("period").unwrap_or(&month);
+        if period.len() != 7 || period.as_bytes()[4] != b'-' {
+            return json_error(stream, 400, "period must be YYYY-MM");
+        }
+        let store = self.store.as_ref();
+        let quota = match store.get_quota(&principal.plan) {
+            Ok(q) => q,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let today = match store.usage_window(&principal.tenant_id, &day) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let selected = match store.usage_window(&principal.tenant_id, period) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let entries = match store.usage_entries(&principal.tenant_id, period, 1000) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        write_json(
+            stream,
+            200,
+            &json!({
+                "scope": "tenant",
+                "tenant_id": principal.tenant_id,
+                "plan": principal.plan,
+                "period": period,
+                "quota": quota,
+                "today": today,
+                "month": selected,
+                "entries": entries,
+            }),
+        )
     }
 
     /// SSE 事件流：把 `audit_log` 增量包装为 EVENT/v1 帧推送。客户端断开即退出。

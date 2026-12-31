@@ -296,3 +296,82 @@ fn multi_tenant_isolation_admin_api_and_token_revocation() {
 
     running.shutdown();
 }
+
+#[test]
+fn quota_gate_and_billing_ledger() {
+    let model = MockServer::start(scripted(vec![MockResponse::json(
+        200,
+        chat_body("Q OK", 7, 4),
+    )]));
+    let ws = TempWorkspace::new("mt-billing");
+    let config = write_config(&ws.root, &model.url);
+    let db = ws.root.join("Data").join("nexus.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+    let store = Store::open(&db).unwrap();
+    let tenant = store.create_tenant("QuotaCo", "free").unwrap();
+    let owner = store.create_user(&tenant.id, "owner", ROLE_OWNER).unwrap();
+    let member = store.create_user(&tenant.id, "dev", ROLE_MEMBER).unwrap();
+    let mut quota = nexus_store::default_quota("free");
+    quota.max_tasks_per_day = 1;
+    store.set_quota(&quota).unwrap();
+    let (_, tok) = store.issue_token(&owner.id, "owner").unwrap();
+    let (_, member_tok) = store.issue_token(&member.id, "dev").unwrap();
+    drop(store);
+
+    let running = spawn(ServeOptions {
+        host: "127.0.0.1".into(),
+        port: 0,
+        token: None,
+        web_dir: None,
+        engine: engine_options(&ws, &config),
+        service: "cloud",
+        multi_tenant: true,
+    })
+    .expect("spawn billing cloud");
+    let port = running.port;
+
+    let (status, _) = http(
+        port,
+        "POST",
+        "/api/tasks",
+        Some(&tok),
+        Some(&card_json("MT-Q1", Default::default()).to_string()),
+    );
+    assert_eq!(status, 202);
+    wait_until(Duration::from_secs(15), || {
+        let (_, v) = http(port, "GET", "/api/admin/billing", Some(&tok), None);
+        v["today"]["tasks"].as_i64() == Some(1)
+    });
+
+    let (status, bill) = http(port, "GET", "/api/admin/billing", Some(&tok), None);
+    assert_eq!(status, 200);
+    assert_eq!(bill["quota"]["max_tasks_per_day"], 1);
+    assert_eq!(bill["today"]["tasks"], 1);
+    assert_eq!(bill["month"]["tokens_in"], 7);
+    assert_eq!(bill["month"]["tokens_out"], 4);
+    assert_eq!(bill["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(bill["entries"][0]["task_code"], "MT-Q1");
+
+    // 超日任务配额 → 402 Payment Required
+    let (status, err) = http(
+        port,
+        "POST",
+        "/api/tasks",
+        Some(&tok),
+        Some(&card_json("MT-Q2", Default::default()).to_string()),
+    );
+    assert_eq!(status, 402, "body={err}");
+    assert!(err["error"].as_str().unwrap().contains("daily task quota exceeded"));
+    // 任务包导入同样受配额门禁（含合法 bundle 时返回 402；此处非法 JSON 先 400）
+    let (status, _) = http(port, "POST", "/api/bundles", Some(&tok), Some("{}"));
+    assert_eq!(status, 400);
+
+    // 非管理员 403；非法 period 400
+    assert_eq!(http(port, "GET", "/api/admin/billing", Some(&member_tok), None).0, 403);
+    assert_eq!(
+        http(port, "GET", "/api/admin/billing?period=2026-1", Some(&tok), None).0,
+        400
+    );
+    running.shutdown();
+}
