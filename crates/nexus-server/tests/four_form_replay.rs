@@ -222,6 +222,7 @@ fn four_forms_replay_same_bundle_fingerprint_and_event_sequence() {
         multi_tenant: false,
         rate_limit_per_min: 0,
         token_ttl_days: 0,
+        alert_webhook: String::new(),
     })
     .expect("spawn local web");
     let (status, body) = http(
@@ -249,6 +250,7 @@ fn four_forms_replay_same_bundle_fingerprint_and_event_sequence() {
         multi_tenant: false,
         rate_limit_per_min: 0,
         token_ttl_days: 0,
+        alert_webhook: String::new(),
     })
     .expect("spawn cloud");
     let (status, body) = http(

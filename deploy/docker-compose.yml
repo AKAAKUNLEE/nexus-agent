@@ -1,0 +1,41 @@
+services:
+  nexus-agent:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: nexus-agent:local
+    container_name: nexus-agent
+    restart: unless-stopped
+    ports:
+      - "17626:17626"
+    volumes:
+      - nexus_data:/var/lib/nexus-agent
+      - ../Config/model.toml:/etc/nexus-agent/model.toml:ro
+    command:
+      - cloud
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "17626"
+      - --multi-tenant
+      - --token
+      - ${NEXUS_TOKEN:?set NEXUS_TOKEN in .env}
+      - --db
+      - /var/lib/nexus-agent/nexus.db
+      - --config
+      - /etc/nexus-agent/model.toml
+      - --web-dir
+      - /usr/share/nexus-agent/web
+      - --token-ttl-days
+      - "30"
+      - --rate-limit-per-min
+      - "120"
+    healthcheck:
+      test: ["CMD", "nexus-server", "doctor", "--db", "/var/lib/nexus-agent/nexus.db", "--json"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  nexus_data:

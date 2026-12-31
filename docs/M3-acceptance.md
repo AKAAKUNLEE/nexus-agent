@@ -82,3 +82,13 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 25 | `Store::gc_expired` 与 `nexus-server gc`：dry-run、默认仅运行态数据、审计/计费显式 opt-in、租户与待决审批永不删除 | 通过 | `gc_repo.rs::gc_respects_dry_run_and_opt_in_tables`、`tests/m5_observability.rs::gc_cli_dry_run_and_opt_in_tables` |
 
 运维提示：`GET /metrics` 可直接接入 Prometheus 抓取；`/api/admin/requests` 与操作审计通过 `X-Request-Id` 关联定位限流与鉴权问题。定期执行 `nexus-server gc --older-than-days 30 --dry-run` 评估回收量，确认后再执行实际清理；合规/财务账本需显式带 `--include-audit` / `--include-billing`。管理后台 `/admin` 新增「请求诊断」页与 Prometheus 指标拉取按钮。
+
+## M6 告警与运维部署（v0.7.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 26 | Schema v7：`alert_rules` / `alert_events` 迁移幂等、默认规则播种、CRUD、冷却去重与审计持久化 | 通过 | `migrate.rs`、`alert_repo.rs::alert_rules_crud_cooldown_and_events` |
+| 27 | owner 独占告警管理 API、输入校验、指标采样与 Webhook mock 投递、测试端点与限流豁免 | 通过 | `serve.rs::admin_alert_*`、`tests/m6_alerts.rs::alert_rules_owner_rbac_validation_metrics_and_audit`、`alert_evaluation_cooldown_and_webhook_delivery` |
+| 28 | `/metrics` 与 `/api/admin/health` 告警指标、`nexus-server doctor` 只读巡检 JSON 与 `0/1/2` 退出码、`deploy/` 部署样例 | 通过 | `tests/m6_alerts.rs::doctor_cli_json_report_and_exit_codes`、`deploy/README.md` |
+
+运维提示：`--alert-webhook http://127.0.0.1:9000/nexus-alert` 或管理后台「告警中心」按规则设置 Webhook（仅无凭据 `http://`）；`nexus-server doctor --db Data\nexus.db --json` 可接入 cron / systemd / Docker HEALTHCHECK；`deploy/` 提供容器、systemd 与 Windows 维护任务样例。

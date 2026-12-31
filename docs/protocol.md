@@ -178,7 +178,7 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
 - **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
 - **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
-- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 新增 `schema_version` 字段（当前 6）。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M6 起当前 7）。
 
 ### 安全与可运维性（M4，schema v6）
 
@@ -202,3 +202,20 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 |---|---|---|
 | `/metrics` | GET | Prometheus 文本指标（owner/admin，不限流） |
 | `/api/admin/requests` | GET | 最近请求环形缓冲查询（`tenant_id`、`status`、`limit`） |
+
+### 告警、Webhook 与健康巡检（M6，schema v7）
+
+- **Schema v7**：新增 `alert_rules`（`id`、`name`、`metric`、`threshold`、`cooldown_sec`、`enabled`、`webhook_url`）与 `alert_events`（`seq`、`ts_ms`、`rule_id`、`rule_name`、`metric`、`value`、`threshold`、`severity`、`message`、`webhook_status`、`detail_json`）。服务启动幂等播种 3 条默认规则（限流 ≥5 / 5xx ≥1 / 过期令牌 ≥1），删除规则不删除历史事件。
+- **指标采样与冷却去重**：支持 `rate_limited_total`、`http_5xx_total`、`expired_tokens`、`past_due_subscriptions`、`pending_approvals`、`recent_buffer_usage` 六类指标；服务启动与请求入口按 60s CAS 节流评估，`POST /api/admin/alerts/evaluate` 立即评估；`try_reserve_alert` 按 `MAX(ts_ms)` 与规则 `cooldown_sec` 去重，值 ≥2×阈值（且阈值 >0）记 `critical`，否则 `warning`。
+- **Webhook 投递**：`--alert-webhook URL` 配置全局地址，规则 `webhook_url` 可覆盖。仅允许无凭据、无空白/控制字符的 ASCII `http://host[:port][/path]`（拒绝 `https://` 与 `user:pass@`）；POST JSON 含 `type: "nexus.alert"`、`X-Nexus-Event: nexus.alert` 与规则/指标/值/消息字段，HTTP 状态码记入 `alert_events.webhook_status`（未配置 `0`、失败 `-1`），投递失败不阻塞主服务。规则保存/删除写 `admin_audit`。
+- **权限**：以下告警端点全部仅 `owner` 可访问，admin/member 回 403；诊断端点不受租户限流影响。
+- **指标与健康扩展**：`/metrics` 新增 `nexus_server_alert_rules_total`、`nexus_server_alert_events_total`、`nexus_server_alert_webhook_configured`；`/api/admin/health` 新增 `alert_rules`、`alert_events`、`alert_webhook_configured`。
+- **健康巡检 CLI**：`nexus-server doctor [--db PATH] [--config PATH] [--json]` 全程只读（只读连接，不触发自动迁移），检查数据库存在性、`PRAGMA integrity_check`、`user_version`（期望 7）、`journal_mode`、页面/文件大小与 WAL 比例、过期令牌、欠费订阅、待决审批、告警规则/事件、模型配置；stdout 单行 JSON 报告，退出码 `0`=正常、`1`=警告、`2`=错误。`deploy/` 提供 Dockerfile、docker-compose、systemd 与 Windows 计划任务样例。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/admin/alerts/rules` | GET / POST | 查询或保存告警规则（`id`、`name`、`metric`、`threshold`、`cooldown_sec`、`enabled`、`webhook_url`） |
+| `/api/admin/alerts/rules/delete` | POST | 删除规则（`{"id": "..."}`） |
+| `/api/admin/alerts/events` | GET | 查询事件账本（`rule_id`、`limit`） |
+| `/api/admin/alerts/evaluate` | POST | 立即评估（返回 `triggered` 与最近事件） |
+| `/api/admin/alerts/test` | POST | 投递测试 Webhook（`{"webhook_url": "..."}`，省略则用全局地址） |

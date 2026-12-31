@@ -37,6 +37,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 6,
         sql: SCHEMA_V6,
     },
+    Migration {
+        version: 7,
+        sql: SCHEMA_V7,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -248,6 +252,41 @@ CREATE TABLE IF NOT EXISTS admin_audit (
 CREATE INDEX IF NOT EXISTS idx_admin_audit_tenant ON admin_audit(tenant_id, seq);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit(action, seq);
 CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit(ts_ms);
+"#;
+
+/// v7：告警规则与告警事件账本（M6-A）。
+///
+/// - `alert_rules` 保存可编辑阈值、冷却时间与可选 webhook 覆盖地址；
+/// - `alert_events` 记录每次真实触发的指标值、阈值与 webhook 投递状态，
+///   与冷却窗口配合避免告警风暴；规则删除不级联删除历史事件，保留审计轨迹。
+const SCHEMA_V7: &str = r#"
+CREATE TABLE IF NOT EXISTS alert_rules (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    metric        TEXT NOT NULL,
+    threshold     REAL NOT NULL,
+    cooldown_sec  INTEGER NOT NULL DEFAULT 300,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    webhook_url   TEXT NOT NULL DEFAULT '',
+    created_ms    INTEGER NOT NULL,
+    updated_ms    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_rules_metric ON alert_rules(metric, enabled);
+CREATE TABLE IF NOT EXISTS alert_events (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms           INTEGER NOT NULL,
+    rule_id         TEXT NOT NULL,
+    rule_name       TEXT NOT NULL,
+    metric          TEXT NOT NULL,
+    value           REAL NOT NULL,
+    threshold       REAL NOT NULL,
+    severity        TEXT NOT NULL,
+    message         TEXT NOT NULL,
+    webhook_status  INTEGER NOT NULL DEFAULT 0,
+    detail_json     TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events(ts_ms);
+CREATE INDEX IF NOT EXISTS idx_alert_events_rule ON alert_events(rule_id, seq);
 "#;
 
 /// 读取当前 schema 版本。

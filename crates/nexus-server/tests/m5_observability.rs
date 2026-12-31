@@ -100,6 +100,7 @@ fn setup_server(tag: &str, rate_limit_per_min: i64) -> (TempWorkspace, std::path
         multi_tenant: true,
         rate_limit_per_min,
         token_ttl_days: 0,
+        alert_webhook: String::new(),
     })
     .expect("spawn cloud");
     (ws, db, running.port)
@@ -150,7 +151,7 @@ fn metrics_endpoint_auth_and_request_tracing() {
     assert!(auto_rid.starts_with("req_"), "rid={auto_rid}");
     assert!(header(&headers, "content-type").unwrap().contains("version=0.0.4"));
     for metric in [
-        "nexus_server_info{service=\"cloud\",schema_version=\"6\"} 1",
+        "nexus_server_info{service=\"cloud\",schema_version=\"7\"} 1",
         "nexus_server_uptime_ms",
         "nexus_server_requests_total",
         "nexus_server_requests_limited_total",

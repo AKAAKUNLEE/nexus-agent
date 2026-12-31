@@ -78,6 +78,7 @@ fn setup_server(tag: &str, ttl_days: i64) -> (TempWorkspace, std::path::PathBuf,
         multi_tenant: true,
         rate_limit_per_min: 0,
         token_ttl_days: ttl_days,
+        alert_webhook: String::new(),
     })
     .expect("spawn cloud");
     (ws, db, running.port)
@@ -306,7 +307,7 @@ fn online_backup_and_restore_cli_while_server_running() {
     assert!(output.status.success(), "stderr={}", String::from_utf8_lossy(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ok"], true);
-    assert_eq!(report["schema_version"], 6);
+    assert_eq!(report["schema_version"], 7);
     assert_eq!(report["integrity"], "ok");
     assert_eq!(http(port, "GET", "/healthz", None, None).0, 200);
 
@@ -333,7 +334,7 @@ fn online_backup_and_restore_cli_while_server_running() {
     assert_eq!(report["operation"], "restore");
     assert_eq!(report["integrity"], "ok");
     assert_eq!(http(port, "GET", "/api/tasks", Some(&raw), None).0, 200);
-    assert_eq!(Store::open(&db).unwrap().user_version().unwrap(), 6);
+    assert_eq!(Store::open(&db).unwrap().user_version().unwrap(), 7);
 
     // 参数校验
     assert!(!Command::new(env!("CARGO_BIN_EXE_nexus-server"))

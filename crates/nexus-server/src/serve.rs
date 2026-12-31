@@ -21,12 +21,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nexus_protocol::{Event, PROTOCOL_VERSION, TaskBundle, TaskCard, bundle_fingerprint, validate};
 use nexus_runtime::{ApprovalDecision, ApprovalDecisionSink, Runtime};
 use nexus_store::{
-    AuthPrincipal, DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED,
-    EVENT_RENEWED, EVENT_TRIAL_STARTED, ROLE_OWNER, Store, SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE,
-    SUB_TRIAL, Subscription, default_price_micros, utc_day_month, valid_status,
+    AlertRuleInput, AuthPrincipal, DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE,
+    EVENT_PLAN_CHANGED, EVENT_RENEWED, EVENT_TRIAL_STARTED, ROLE_OWNER, Store, SUB_ACTIVE,
+    SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL, Subscription, default_price_micros, utc_day_month,
+    valid_alert_metric, valid_status,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::alerts::{AlertSample, post_test_webhook, post_webhook, valid_webhook_url};
 
 use crate::cli::status_json;
 use crate::engine::{EngineOptions, open_with_channel_gate};
@@ -40,6 +43,8 @@ const DEFAULT_RATE_LIMIT_PER_MIN: i64 = 600;
 const DEFAULT_TOKEN_TTL_DAYS: i64 = 90;
 /// 最近请求环形缓冲容量。
 const MAX_RECENT_REQUESTS: usize = 500;
+/// 告警评估的请求节流间隔（毫秒）。
+const ALERT_INTERVAL_MS: i64 = 60_000;
 
 /// 每连接线程的请求上下文，供 `X-Request-Id` 响应头、审计关联与请求诊断共用。
 #[derive(Debug, Default, Clone)]
@@ -86,6 +91,8 @@ pub struct ServeOptions {
     pub rate_limit_per_min: i64,
     /// 新签发令牌有效期天数（0 表示永不过期）。
     pub token_ttl_days: i64,
+    /// 全局告警 Webhook（http://...，空表示不投递；规则可单独覆盖）。
+    pub alert_webhook: String,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +120,8 @@ struct Server {
     request_seq: AtomicU64,
     status_counts: Mutex<BTreeMap<String, u64>>,
     recent_requests: Mutex<VecDeque<RequestRecord>>,
+    alert_webhook: String,
+    last_alert_ms: AtomicI64,
     stop: Arc<AtomicBool>,
 }
 
@@ -252,6 +261,11 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
         }
     };
 
+    // M6-A：首次启动播种默认告警规则（幂等，不覆盖用户修改）。
+    if let Err(e) = store.seed_default_alert_rules() {
+        eprintln!("[{}] seed default alert rules failed: {e}", options.service);
+    }
+
     let listener = TcpListener::bind((host, options.port))
         .map_err(|e| format!("bind {}:{} failed: {e}", options.host, options.port))?;
     listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
@@ -286,6 +300,8 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
         request_seq: AtomicU64::new(0),
         status_counts: Mutex::new(BTreeMap::new()),
         recent_requests: Mutex::new(VecDeque::with_capacity(MAX_RECENT_REQUESTS)),
+        alert_webhook: options.alert_webhook.clone(),
+        last_alert_ms: AtomicI64::new(boot_ms),
         stop: Arc::clone(&stop),
     });
     let stop_thread = Arc::clone(&stop);
@@ -336,6 +352,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
     let mut multi_tenant = false;
     let mut rate_limit_per_min = DEFAULT_RATE_LIMIT_PER_MIN;
     let mut token_ttl_days = DEFAULT_TOKEN_TTL_DAYS;
+    let mut alert_webhook = String::new();
     let mut engine = EngineOptions::portable_defaults();
     let mut index = 0;
     while index < args.len() {
@@ -380,6 +397,13 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
                     return 2;
                 }
             },
+            "alert-webhook" => {
+                if !valid_webhook_url(value) {
+                    eprintln!("invalid --alert-webhook {value} (expect http://host[:port][/path])");
+                    return 2;
+                }
+                alert_webhook = value.clone();
+            }
             "db" => engine.db_path = PathBuf::from(value),
             "config" => engine.config_path = Some(PathBuf::from(value)),
             "workspace" => engine.workspace_root = PathBuf::from(value),
@@ -401,6 +425,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
         multi_tenant,
         rate_limit_per_min,
         token_ttl_days,
+        alert_webhook,
     }) {
         Ok(_) => 0,
         Err(e) => {
@@ -413,7 +438,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
 fn usage(service: &str) {
     eprintln!(
         "usage: nexus-server {service} [--host HOST] [--port PORT] [--token TOKEN] [--multi-tenant]\n  \
-         [--rate-limit-per-min N] [--token-ttl-days N] [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]"
+         [--rate-limit-per-min N] [--token-ttl-days N] [--alert-webhook URL] [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]"
     );
 }
 
@@ -831,6 +856,7 @@ impl Server {
             return write_response(stream, 204, "text/plain", &[]);
         }
         self.maybe_settle_due();
+        self.maybe_evaluate_alerts(false);
         if req.path == "/healthz" {
             return write_json(
                 stream,
@@ -863,6 +889,8 @@ impl Server {
         // 诊断端点始终可用，便于限流时排查运行态。
         if req.path != "/api/admin/health"
             && req.path != "/api/admin/requests"
+            && req.path != "/api/admin/alerts/evaluate"
+            && req.path != "/api/admin/alerts/test"
             && req.path != "/metrics"
             && let Some(retry) = self.rate_limited(&principal.tenant_id)
         {
@@ -1118,6 +1146,12 @@ impl Server {
             ("GET", "/api/admin/billing/export") => self.admin_billing_export(stream, req, principal),
             ("GET", "/api/admin/health") => self.admin_health(stream),
             ("GET", "/api/admin/requests") => self.admin_requests(stream, req, principal),
+            ("GET", "/api/admin/alerts/rules") => self.admin_alert_rules(stream, principal),
+            ("POST", "/api/admin/alerts/rules") => self.admin_save_alert_rule(stream, req, principal),
+            ("POST", "/api/admin/alerts/rules/delete") => self.admin_delete_alert_rule(stream, req, principal),
+            ("GET", "/api/admin/alerts/events") => self.admin_alert_events(stream, req, principal),
+            ("POST", "/api/admin/alerts/evaluate") => self.admin_evaluate_alerts(stream, principal),
+            ("POST", "/api/admin/alerts/test") => self.admin_test_alert_webhook(stream, req, principal),
             // ---------- M3-C 订阅生命周期与转化指标 ----------
             ("GET", "/api/admin/subscriptions") => {
                 match self.admin_scope_tenant(req, principal) {
@@ -1891,6 +1925,8 @@ impl Server {
             .filter(|t| t.expires_ms.is_some_and(|end| end <= now))
             .count();
         let audit_total = self.store.admin_audit_count(None).unwrap_or(0);
+        let alert_rules = self.store.list_alert_rules().map(|r| r.len() as i64).unwrap_or(0);
+        let alert_events = self.store.alert_events_count().unwrap_or(0);
         let (day, _) = utc_day_month();
         let usage = self.store.usage_window_all(&day).unwrap_or_default();
         let subscriptions = self.store.metrics_snapshot().ok();
@@ -1915,6 +1951,9 @@ impl Server {
             ("Active API tokens.", "nexus_server_tokens_active", active_tokens as i64),
             ("Expired API tokens.", "nexus_server_tokens_expired", expired_tokens as i64),
             ("Admin audit entries.", "nexus_server_admin_audit_total", audit_total),
+            ("Configured alert rules.", "nexus_server_alert_rules_total", alert_rules),
+            ("Triggered alert events.", "nexus_server_alert_events_total", alert_events),
+            ("Global alert webhook configured.", "nexus_server_alert_webhook_configured", i64::from(!self.alert_webhook.is_empty())),
             ("Recent request ring buffer length.", "nexus_server_recent_requests", recent_len as i64),
             ("Tasks recorded today.", "nexus_server_usage_tasks_today", usage.tasks),
             ("Tokens in recorded today.", "nexus_server_usage_tokens_in_today", usage.tokens_in),
@@ -1977,6 +2016,237 @@ impl Server {
         )
     }
 
+    /// M6-B：owner 独占门禁（告警配置与历史事件属平台级运维面）。
+    fn require_owner(&self, stream: &mut TcpStream, principal: &AuthPrincipal) -> bool {
+        if principal.role == ROLE_OWNER {
+            true
+        } else {
+            let _ = json_error(stream, 403, "owner role required");
+            false
+        }
+    }
+
+    fn alert_sample(&self) -> AlertSample {
+        let now = now_ms();
+        let tokens = self.store.list_tokens(None).unwrap_or_default();
+        let expired_tokens = tokens
+            .iter()
+            .filter(|t| t.expires_ms.is_some_and(|end| end <= now))
+            .count() as f64;
+        let past_due = self.store.metrics_snapshot().ok().map(|s| s.past_due as f64).unwrap_or(0.0);
+        let pending_approvals = self.store.list_pending_approvals().map(|v| v.len() as f64).unwrap_or(0.0);
+        let status_counts = self.status_counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let recent_usage = self.recent_requests.lock().unwrap_or_else(|e| e.into_inner()).len() as f64;
+        AlertSample {
+            rate_limited_total: self.requests_limited.load(Ordering::Relaxed) as f64,
+            http_5xx_total: status_counts.get("5xx").copied().unwrap_or(0) as f64,
+            expired_tokens,
+            past_due_subscriptions: past_due,
+            pending_approvals,
+            recent_buffer_usage: recent_usage,
+        }
+    }
+
+    /// 请求节流评估（60s），避免每次请求都扫规则与冷却窗口。
+    fn maybe_evaluate_alerts(&self, throttled: bool) {
+        let now = now_ms();
+        let last = self.last_alert_ms.load(Ordering::Relaxed);
+        if throttled && now.saturating_sub(last) < ALERT_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_alert_ms
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Err(e) = self.evaluate_alerts_now() {
+            eprintln!("[{}] alert evaluation failed: {e}", self.service);
+        }
+    }
+
+    fn evaluate_alerts_now(&self) -> std::result::Result<usize, String> {
+        let rules = self.store.list_alert_rules().map_err(|e| e.to_string())?;
+        let sample = self.alert_sample();
+        let mut triggered = 0;
+        for rule in rules {
+            if !rule.enabled {
+                continue;
+            }
+            let Some(value) = sample.value_for(&rule.metric) else {
+                continue;
+            };
+            if value < rule.threshold {
+                continue;
+            }
+            let severity = if value >= rule.threshold * 2.0 && rule.threshold > 0.0 {
+                "critical"
+            } else {
+                "warning"
+            };
+            let message = format!("{}: {} >= {}", rule.name, value, rule.threshold);
+            let detail = json!({"service": self.service, "metric": rule.metric, "value": value});
+            let Some(event) = self
+                .store
+                .try_reserve_alert(&rule, value, severity, &message, &detail)
+                .map_err(|e| e.to_string())?
+            else {
+                continue;
+            };
+            let url = if rule.webhook_url.is_empty() {
+                self.alert_webhook.as_str()
+            } else {
+                rule.webhook_url.as_str()
+            };
+            let status = post_webhook(url, &event);
+            if let Err(e) = self.store.set_alert_webhook_status(event.seq, status) {
+                eprintln!("[{}] record alert webhook status failed: {e}", self.service);
+            }
+            triggered += 1;
+        }
+        Ok(triggered)
+    }
+
+    fn admin_alert_rules(&self, stream: &mut TcpStream, principal: &AuthPrincipal) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        match self.store.list_alert_rules() {
+            Ok(rules) => write_json(stream, 200, &json!({"count": rules.len(), "rules": rules})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn admin_save_alert_rule(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return json_error(stream, 400, "invalid JSON body"),
+        };
+        let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let metric = body.get("metric").and_then(Value::as_str).unwrap_or("");
+        let threshold = body.get("threshold").and_then(Value::as_f64).unwrap_or(-1.0);
+        let cooldown_sec = body.get("cooldown_sec").and_then(Value::as_i64).unwrap_or(300);
+        let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        let webhook_url = body.get("webhook_url").and_then(Value::as_str).unwrap_or("").trim();
+        if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return json_error(stream, 400, "invalid rule id");
+        }
+        if name.is_empty() || name.len() > 120 || !valid_alert_metric(metric) {
+            return json_error(stream, 400, "invalid rule name or metric");
+        }
+        if !threshold.is_finite() || threshold < 0.0 || !(1..=86_400).contains(&cooldown_sec) {
+            return json_error(stream, 400, "invalid threshold or cooldown_sec");
+        }
+        if !webhook_url.is_empty() && !valid_webhook_url(webhook_url) {
+            return json_error(stream, 400, "invalid webhook_url (expect http://host[:port][/path])");
+        }
+        match self.store.save_alert_rule(AlertRuleInput {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            metric: metric.to_owned(),
+            threshold,
+            cooldown_sec,
+            enabled,
+            webhook_url: webhook_url.to_owned(),
+        }) {
+            Ok(rule) => {
+                self.audit(principal, &principal.tenant_id, "alert_rule.save", "alert_rule", id, json!({"metric": metric}));
+                write_json(stream, 200, &json!({"rule": rule}))
+            }
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn admin_delete_alert_rule(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return json_error(stream, 400, "invalid JSON body"),
+        };
+        let Some(id) = body.get("id").and_then(Value::as_str) else {
+            return json_error(stream, 400, "id required");
+        };
+        match self.store.delete_alert_rule(id) {
+            Ok(true) => {
+                self.audit(principal, &principal.tenant_id, "alert_rule.delete", "alert_rule", id, json!({}));
+                write_json(stream, 200, &json!({"ok": true, "id": id}))
+            }
+            Ok(false) => json_error(stream, 404, "alert rule not found"),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn admin_alert_events(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let limit = req.query("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+        match self.store.list_alert_events(req.query("rule_id"), limit) {
+            Ok(events) => write_json(stream, 200, &json!({"count": events.len(), "events": events})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn admin_evaluate_alerts(&self, stream: &mut TcpStream, principal: &AuthPrincipal) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let last = now_ms();
+        self.last_alert_ms.store(last, Ordering::Relaxed);
+        match self.evaluate_alerts_now() {
+            Ok(triggered) => match self.store.list_alert_events(None, 20) {
+                Ok(events) => write_json(stream, 200, &json!({"ok": true, "triggered": triggered, "events": events})),
+                Err(e) => json_error(stream, 500, &e.to_string()),
+            },
+            Err(e) => json_error(stream, 500, &e),
+        }
+    }
+
+    fn admin_test_alert_webhook(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+        let url = body.get("webhook_url").and_then(Value::as_str).unwrap_or("");
+        let url = if url.is_empty() { self.alert_webhook.as_str() } else { url };
+        if url.is_empty() {
+            return json_error(stream, 400, "no webhook configured (--alert-webhook or webhook_url)");
+        }
+        if !valid_webhook_url(url) {
+            return json_error(stream, 400, "invalid webhook_url");
+        }
+        let status = post_test_webhook(url);
+        let ok = (200..300).contains(&status);
+        write_json(stream, if ok { 200 } else { 502 }, &json!({"ok": ok, "status": status}))
+    }
+
     /// M3-D3：运行态诊断（鉴权后可用；限流时不拦截，便于排查）。
     fn admin_health(&self, stream: &mut TcpStream) -> std::io::Result<()> {
         let now = now_ms();
@@ -2004,6 +2274,9 @@ impl Server {
                 "requests_limited": self.requests_limited.load(Ordering::Relaxed),
                 "status_counts": status_counts,
                 "recent_requests": recent_requests,
+                "alert_rules": self.store.list_alert_rules().map(|r| r.len() as i64).unwrap_or(0),
+                "alert_events": self.store.alert_events_count().unwrap_or(0),
+                "alert_webhook_configured": !self.alert_webhook.is_empty(),
                 "settled_total": self.settled_total.load(Ordering::Relaxed),
                 "last_settle_ms": self.last_settle_ms.load(Ordering::Relaxed),
                 "tenants_total": tenants_total,

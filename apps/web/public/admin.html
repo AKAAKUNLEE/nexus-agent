@@ -63,7 +63,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
 <body>
 <div class="app">
   <aside class="sidebar">
-    <div class="brand">NexusAgent<small>云端管理后台 · M5</small></div>
+    <div class="brand">NexusAgent<small>云端管理后台 · M6</small></div>
     <button class="nav-item active" data-tab="overview">概览指标</button>
     <button class="nav-item" data-tab="subscriptions">订阅管理</button>
     <button class="nav-item" data-tab="billing">账单与配额</button>
@@ -71,6 +71,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
     <button class="nav-item" data-tab="tenants">租户与令牌</button>
     <button class="nav-item" data-tab="audit">操作审计</button>
     <button class="nav-item" data-tab="requests">请求诊断</button>
+    <button class="nav-item" data-tab="alerts">告警中心</button>
     <div class="sidebar-foot">所有数据经 /api/admin/* 获取<br />令牌仅存于当前会话</div>
   </aside>
   <main class="main">
@@ -88,6 +89,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
       <section id="tab-tenants" style="display:none"></section>
       <section id="tab-audit" style="display:none"></section>
       <section id="tab-requests" style="display:none"></section>
+      <section id="tab-alerts" style="display:none"></section>
     </div>
   </main>
 </div>
@@ -137,6 +139,7 @@ async function renderOverview() {
     ["流失率", (m.churn_rate_permille / 10).toFixed(1) + "%", `取消事件 ${m.cancellations}`],
     ["运行态诊断", `schema v${h.schema_version}`, `限流 ${h.rate_limit_per_min}/分 · 429 ${h.requests_limited} · 已结算 ${h.settled_total} · 令牌 TTL ${h.token_ttl_days}天`],
     ["HTTP 请求", `${h.requests_total ?? 0}`, `2xx ${h.status_counts?.["2xx"] ?? 0} · 4xx ${h.status_counts?.["4xx"] ?? 0} · 最近缓冲 ${h.recent_requests ?? 0}`],
+    ["告警", `${h.alert_rules ?? 0} 条规则`, `事件 ${h.alert_events ?? 0} · Webhook ${h.alert_webhook_configured ? "已配置" : "未配置"}`],
   ];
   $("#tab-overview").innerHTML = `<div class="grid">${cards.map(([l, v, s]) =>
     `<div class="card"><div class="label">${l}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join("")}</div>` +
@@ -392,6 +395,93 @@ async function renderRequests() {
   };
 }
 
+const ALERT_METRICS = [
+  "rate_limited_total", "http_5xx_total", "expired_tokens",
+  "past_due_subscriptions", "pending_approvals", "recent_buffer_usage"
+];
+
+async function renderAlerts() {
+  const [rules, events] = await Promise.all([
+    api("/api/admin/alerts/rules"),
+    api("/api/admin/alerts/events?limit=100"),
+  ]);
+  const ruleRows = (rules.rules || []).map((r) => `<tr>
+    <td><code>${esc(r.id)}</code></td><td>${esc(r.name)}</td><td><code>${esc(r.metric)}</code></td>
+    <td>${esc(r.threshold)}</td><td>${r.cooldown_sec}s</td><td>${r.enabled ? "启用" : "停用"}</td>
+    <td>${esc(r.webhook_url || "-")}</td>
+    <td><button class="mini" data-edit="${esc(r.id)}">载入</button>
+        <button class="mini danger" data-del="${esc(r.id)}">删除</button></td>
+  </tr>`).join("");
+  const eventRows = (events.events || []).map((e) => `<tr>
+    <td>${e.seq}</td><td>${ts(e.ts_ms)}</td><td><code>${esc(e.rule_id)}</code></td>
+    <td>${esc(e.metric)}</td><td>${esc(e.value)} / ${esc(e.threshold)}</td>
+    <td>${statusTag(esc(e.severity))}</td><td>${esc(e.message)}</td>
+    <td>${esc(e.webhook_status)}</td>
+  </tr>`).join("");
+  const metricOpts = ALERT_METRICS.map((m) => `<option value="${m}" ${m === "rate_limited_total" ? "selected" : ""}>${m}</option>`).join("");
+  $("#tab-alerts").innerHTML = `
+    <div class="panel"><h2>告警规则与 Webhook（仅 owner）</h2>
+      <div class="row">
+        <input id="al-id" placeholder="规则 ID（字母数字/-/_）" style="width:190px" />
+        <input id="al-name" placeholder="规则名称" style="width:180px" />
+        <select id="al-metric">${metricOpts}</select>
+        <input id="al-threshold" type="number" step="0.1" min="0" value="1" style="width:90px" title="阈值" />
+        <input id="al-cooldown" type="number" min="1" max="86400" value="300" style="width:90px" title="冷却秒" />
+        <input id="al-webhook" placeholder="http://host/path（可选）" style="width:230px" />
+        <label class="muted"><input id="al-enabled" type="checkbox" checked /> 启用</label>
+        <button class="primary" id="al-save">保存规则</button>
+        <button id="al-evaluate">立即评估</button>
+        <button id="al-test">测试 Webhook</button>
+      </div>
+      <p class="muted">Webhook 仅支持无凭据 http:// 地址（启动 --alert-webhook 或规则 webhook_url）；60s 节流自动评估，按规则冷却去重。</p>
+    </div>
+    <div class="panel"><h2>规则列表（${rules.count ?? 0}）</h2>${table(
+      ["ID", "名称", "指标", "阈值", "冷却", "状态", "Webhook", "操作"], ruleRows)}</div>
+    <div class="panel"><h2>事件账本（${events.count ?? 0}）</h2>${table(
+      ["Seq", "时间", "规则", "指标", "值 / 阈值", "级别", "消息", "Webhook 状态"], eventRows)}</div>`;
+  const fill = (r) => {
+    $("#al-id").value = r.id; $("#al-name").value = r.name;
+    $("#al-metric").value = r.metric; $("#al-threshold").value = r.threshold;
+    $("#al-cooldown").value = r.cooldown_sec; $("#al-webhook").value = r.webhook_url || "";
+    $("#al-enabled").checked = !!r.enabled;
+  };
+  $("#tab-alerts").querySelectorAll("[data-edit]").forEach((b) => {
+    b.onclick = () => {
+      const r = (rules.rules || []).find((x) => x.id === b.dataset.edit);
+      if (r) fill(r);
+    };
+  });
+  $("#tab-alerts").querySelectorAll("[data-del]").forEach((b) => {
+    b.onclick = async () => {
+      try { await api("/api/admin/alerts/rules/delete", "POST", { id: b.dataset.del }); notice("规则已删除", "ok"); await refresh(); }
+      catch (e) { notice(e.message, "err"); }
+    };
+  });
+  $("#al-save").onclick = async () => {
+    try {
+      await api("/api/admin/alerts/rules", "POST", {
+        id: $("#al-id").value.trim(), name: $("#al-name").value.trim(),
+        metric: $("#al-metric").value, threshold: Number($("#al-threshold").value),
+        cooldown_sec: Number($("#al-cooldown").value),
+        enabled: $("#al-enabled").checked, webhook_url: $("#al-webhook").value.trim(),
+      });
+      notice("规则已保存", "ok"); await refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
+  $("#al-evaluate").onclick = async () => {
+    try {
+      const r = await api("/api/admin/alerts/evaluate", "POST", {});
+      notice(`评估完成：新触发 ${r.triggered} 条`, "ok"); await refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
+  $("#al-test").onclick = async () => {
+    try {
+      const r = await api("/api/admin/alerts/test", "POST", { webhook_url: $("#al-webhook").value.trim() });
+      notice(`测试 Webhook：HTTP ${r.status}`, "ok");
+    } catch (e) { notice(e.message, "err"); }
+  };
+}
+
 const RENDER = {
   overview: renderOverview,
   subscriptions: renderSubscriptions,
@@ -400,6 +490,7 @@ const RENDER = {
   tenants: renderTenants,
   audit: renderAudit,
   requests: renderRequests,
+  alerts: renderAlerts,
 };
 async function refresh() {
   notice("");

@@ -112,6 +112,7 @@ fn subscription_lifecycle_quota_downgrade_and_metrics() {
         multi_tenant: true,
         rate_limit_per_min: 0,
         token_ttl_days: 0,
+        alert_webhook: String::new(),
     })
     .expect("spawn subscription cloud");
     let port = running.port;

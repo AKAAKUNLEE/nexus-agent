@@ -5,9 +5,10 @@
 //! - 单连接 + WAL 足够单机负载；锁中毒时恢复守卫继续使用（库本身仍可用）；
 //! - 任务卡/子任务直接复用 `nexus-protocol` 类型，serde_json 落库。
 
+mod admin_audit_repo;
+mod alert_repo;
 mod approval_repo;
 mod audit;
-mod admin_audit_repo;
 mod backup_repo;
 mod billing_repo;
 mod bundle;
@@ -20,6 +21,11 @@ mod task_repo;
 mod tenant_repo;
 
 pub use admin_audit_repo::AdminAuditEntry;
+pub use alert_repo::{
+    ALERT_EXPIRED_TOKENS, ALERT_HTTP_5XX, ALERT_METRICS, ALERT_PAST_DUE_SUBS,
+    ALERT_PENDING_APPROVALS, ALERT_RATE_LIMITED, ALERT_RECENT_BUFFER, AlertEvent, AlertRule,
+    AlertRuleInput, valid_alert_metric,
+};
 pub use backup_repo::BackupReport;
 pub use approval_repo::{
     APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, ApprovalInput, ApprovalRow,
@@ -64,6 +70,7 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let mut conn = conn;

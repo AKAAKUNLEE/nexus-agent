@@ -8,8 +8,10 @@
 //! - [`cli`]：命令行子命令（run / status / audit / tools / bundle）；
 //! - [`serve`]：本地 Web / 云端 HTTP 服务壳（REST + EVENT/v1 SSE + SPA 静态托管）。
 
+pub mod alerts;
 pub mod backup;
 pub mod cli;
+pub mod doctor;
 pub mod engine;
 pub mod mcp;
 pub mod serve;
