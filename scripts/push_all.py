@@ -123,8 +123,9 @@ def push_github(token: str, message: str, local: dict[str, tuple[str, str, bytes
 
 def push_git(label: str, url: str, token: str, user: str) -> None:
     auth_url = url.replace("https://", f"https://{user}:{token}@", 1)
+    # Gitee/CNB 同时保留 main 与历史 master，两个分支一并同步避免残留旧提交。
     proc = subprocess.run(
-        ["git", "push", auth_url, "HEAD:main", "--quiet"],
+        ["git", "push", auth_url, "HEAD:main", "HEAD:master", "--quiet"],
         cwd=REPO,
         capture_output=True,
         text=True,
