@@ -122,7 +122,7 @@ async function loadTenants() {
 }
 
 async function renderOverview() {
-  const m = await api("/api/admin/metrics");
+  const [m, h] = await Promise.all([api("/api/admin/metrics"), api("/api/admin/health")]);
   const cards = [
     ["租户总数", m.tenants_total, `试用 ${m.trial} · 活跃 ${m.active}`],
     ["付费租户", m.paid_tenants, `欠费 ${m.past_due} · 已取消 ${m.canceled}`],
@@ -130,6 +130,7 @@ async function renderOverview() {
     ["月度经常性收入 MRR", money(m.mrr_micros), "计费单位/月"],
     ["续费次数", m.renewals, `累计账单事件 ${m.events_total}`],
     ["流失率", (m.churn_rate_permille / 10).toFixed(1) + "%", `取消事件 ${m.cancellations}`],
+    ["运行态诊断", `schema v${h.schema_version}`, `限流 ${h.rate_limit_per_min}/分 · 429 ${h.requests_limited} · 已结算 ${h.settled_total}`],
   ];
   $("#tab-overview").innerHTML = `<div class="grid">${cards.map(([l, v, s]) =>
     `<div class="card"><div class="label">${l}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join("")}</div>` +
@@ -160,10 +161,18 @@ async function renderSubscriptions() {
         <input id="sub-days" type="number" value="30" style="width:80px" title="周期天数" />
         <input id="sub-price" type="number" placeholder="月价(micro)，留空用默认" style="width:210px" />
         <button class="primary" id="sub-save">保存订阅</button>
+        <button id="sub-settle" title="仅 owner 可操作；服务启动与请求也会按 60s 节流自动结算">立即结算到期</button>
       </div>
     </div>
     <div class="panel"><h2>订阅列表</h2>${table(
       ["租户", "套餐", "状态", "月价", "当前期末", "续费次数", "取消标记", "操作"], rows)}</div>`;
+  $("#sub-settle").onclick = async () => {
+    try {
+      const r = await api("/api/admin/subscriptions/settle", "POST", {});
+      notice(`结算完成：${r.settled} 条（${(r.events || []).join(", ") || "无到期订阅"}）`, "ok");
+      await refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
   $("#sub-save").onclick = async () => {
     try {
       const body = {
@@ -205,6 +214,7 @@ async function renderBilling() {
         <select id="bill-tenant">${opts}</select>
         <input id="bill-period" value="${esc(d.period || "")}" placeholder="YYYY-MM" style="width:120px" />
         <button class="primary" id="bill-load">查询</button>
+        <button id="bill-export" title="导出 UTF-8 BOM CSV（owner 可跨租户）">导出 CSV</button>
       </div>
       <div class="row" style="margin-top:14px">
         <span class="tag">套餐 ${esc(d.plan)}</span>
@@ -227,6 +237,23 @@ async function renderBilling() {
       $("#tab-billing .panel:last-child h2").textContent = `逐任务明细（${v.period}）`;
       $("#tab-billing .panel:last-child tbody").innerHTML = erows;
       notice("账单已刷新", "ok");
+    } catch (e) { notice(e.message, "err"); }
+  };
+  $("#bill-export").onclick = async () => {
+    try {
+      const qs = new URLSearchParams({ tenant_id: $("#bill-tenant").value, period: $("#bill-period").value.trim() });
+      const resp = await fetch("/api/admin/billing/export?" + qs, {
+        headers: { Authorization: "Bearer " + token() },
+      });
+      if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).error || `HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `billing-${$("#bill-period").value.trim()}-${$("#bill-tenant").value}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notice("CSV 已导出", "ok");
     } catch (e) { notice(e.message, "err"); }
   };
 }

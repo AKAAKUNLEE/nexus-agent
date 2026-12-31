@@ -23,6 +23,8 @@ pub const EVENT_PLAN_CHANGED: &str = "plan_changed";
 pub const EVENT_RENEWED: &str = "renewed";
 pub const EVENT_PAST_DUE: &str = "past_due";
 pub const EVENT_CANCELED: &str = "canceled";
+pub const EVENT_TRIAL_EXPIRED: &str = "trial_expired";
+pub const EVENT_RENEWAL_DUE: &str = "renewal_due";
 
 pub const DAY_MS: i64 = 86_400_000;
 
@@ -66,6 +68,12 @@ pub struct MetricsSnapshot {
     pub cancellations: i64,
     pub churn_rate_permille: i64,
     pub events_total: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SettlementReport {
+    pub settled: i64,
+    pub events: Vec<String>,
 }
 
 /// 套餐月价（micro 单位，1_000_000 = 1 计费单位）；可用管理端覆盖。
@@ -275,6 +283,65 @@ impl Store {
         })
     }
 
+    /// 到期自动结算：期末取消 → `canceled`；试用/活跃到期未续 → `past_due`（降级 free）。
+    /// 幂等：已 `past_due` 且无取消标记的订阅不会重复写事件。
+    pub fn settle_due_subscriptions(&self, now: i64) -> Result<SettlementReport> {
+        self.with_conn(|c| {
+            let tx = c.transaction()?;
+            let mut stmt = tx.prepare(
+                "SELECT tenant_id, plan, status, price_micros_per_month, cancel_at_period_end
+                 FROM subscriptions
+                 WHERE current_period_end_ms <= ?1
+                   AND (status IN ('trial', 'active') OR (status = 'past_due' AND cancel_at_period_end != 0))",
+            )?;
+            let rows = stmt
+                .query_map(params![now], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+            let mut report = SettlementReport {
+                settled: 0,
+                events: Vec::new(),
+            };
+            for (tenant_id, plan, status, price, cancel_marked) in rows {
+                // 期末取消到期：即使状态已是 past_due 也要结清为 canceled
+                let (new_status, kind, detail) = if cancel_marked {
+                    (
+                        SUB_CANCELED,
+                        EVENT_CANCELED,
+                        "period ended with cancel_at_period_end",
+                    )
+                } else if status == SUB_TRIAL {
+                    (SUB_PAST_DUE, EVENT_TRIAL_EXPIRED, "trial period ended")
+                } else {
+                    (SUB_PAST_DUE, EVENT_RENEWAL_DUE, "renewal period ended")
+                };
+                tx.execute(
+                    "UPDATE subscriptions SET status = ?2, cancel_at_period_end = 0, updated_ms = ?3
+                     WHERE tenant_id = ?1",
+                    params![tenant_id, new_status, now],
+                )?;
+                // 生效套餐降级到 free（保留订阅档位与价格供补缴/续费恢复）
+                tx.execute(
+                    "INSERT INTO billing_events(tenant_id, kind, from_plan, to_plan, amount_micros, ts_ms, detail)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![tenant_id, kind, plan, PLAN_FREE, price, now, detail],
+                )?;
+                report.settled += 1;
+                report.events.push(format!("{tenant_id}:{kind}"));
+            }
+            tx.commit()?;
+            Ok(report)
+        })
+    }
+
     /// 付费转化、MRR、续费与流失指标快照（千分比避免浮点误差）。
     pub fn metrics_snapshot(&self) -> Result<MetricsSnapshot> {
         self.with_conn(|c| {
@@ -418,5 +485,60 @@ mod tests {
         assert_eq!(metrics.churn_rate_permille, 333);
         assert_eq!(store.billing_events(Some(&t2.id), 10).unwrap().len(), 3);
         assert_eq!(store.billing_events(None, 10).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn settle_due_subscriptions_covers_trial_renewal_and_period_end_cancel() {
+        let store = Store::open_in_memory().unwrap();
+        let now = now_ms();
+
+        let trial = store.create_tenant("trial-due", PLAN_FREE).unwrap();
+        let active = store.create_tenant("active-due", PLAN_PRO).unwrap();
+        let cancel = store.create_tenant("cancel-due", PLAN_PRO).unwrap();
+        let future = store.create_tenant("not-due", PLAN_PRO).unwrap();
+
+        let mut s = store.get_subscription(&trial.id).unwrap();
+        s.current_period_end_ms = now - 1;
+        store.save_subscription(&s, "", "", "").unwrap();
+
+        let mut s = store.get_subscription(&active.id).unwrap();
+        s.status = SUB_ACTIVE.into();
+        s.price_micros_per_month = default_price_micros(PLAN_PRO);
+        s.current_period_end_ms = now - 1000;
+        store.save_subscription(&s, "", "", "").unwrap();
+
+        let mut s = store.get_subscription(&cancel.id).unwrap();
+        s.status = SUB_ACTIVE.into();
+        s.price_micros_per_month = default_price_micros(PLAN_PRO);
+        s.current_period_end_ms = now - 1000;
+        s.cancel_at_period_end = true;
+        store.save_subscription(&s, "", "", "").unwrap();
+
+        let first = store.settle_due_subscriptions(now).unwrap();
+        assert_eq!(first.settled, 3);
+        assert_eq!(store.get_subscription(&trial.id).unwrap().status, SUB_PAST_DUE);
+        assert_eq!(store.get_subscription(&active.id).unwrap().status, SUB_PAST_DUE);
+        assert_eq!(store.get_subscription(&cancel.id).unwrap().status, SUB_CANCELED);
+        assert!(!store.get_subscription(&cancel.id).unwrap().cancel_at_period_end);
+        assert_eq!(store.effective_plan(&active.id).unwrap(), PLAN_FREE);
+        assert_eq!(store.effective_plan(&future.id).unwrap(), PLAN_PRO);
+
+        // 幂等：重复结算不再写事件
+        let second = store.settle_due_subscriptions(now + 1).unwrap();
+        assert_eq!(second.settled, 0);
+        assert!(second.events.is_empty());
+        assert_eq!(store.billing_events(None, 100).unwrap().len(), 3);
+
+        // 期末取消且已 past_due 的订阅在到期后仍可结清为 canceled
+        let mut s = store.get_subscription(&active.id).unwrap();
+        s.cancel_at_period_end = true;
+        store.save_subscription(&s, "", "", "").unwrap();
+        let third = store.settle_due_subscriptions(now + 2).unwrap();
+        assert_eq!(third.settled, 1);
+        assert_eq!(store.get_subscription(&active.id).unwrap().status, SUB_CANCELED);
+        assert_eq!(store.settle_due_subscriptions(now + 3).unwrap().settled, 0);
+        let metrics = store.metrics_snapshot().unwrap();
+        assert_eq!(metrics.cancellations, 2);
+        assert_eq!(metrics.paid_tenants, 1);
     }
 }

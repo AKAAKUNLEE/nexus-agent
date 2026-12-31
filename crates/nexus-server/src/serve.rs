@@ -13,8 +13,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +31,11 @@ use crate::cli::status_json;
 use crate::engine::{EngineOptions, open_with_channel_gate};
 use crate::mcp::{audit_json, subtask_json, usage_summary_json, usage_summary_json_for_tenant};
 
+/// 订阅到期结算的请求节流间隔（毫秒）。
+const SETTLE_INTERVAL_MS: i64 = 60_000;
+/// 单租户默认每分钟请求上限（令牌桶；0 表示不限流）。
+const DEFAULT_RATE_LIMIT_PER_MIN: i64 = 600;
+
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
     pub host: String,
@@ -41,6 +46,14 @@ pub struct ServeOptions {
     pub service: &'static str,
     /// 开启 M3-A 用户级令牌鉴权与多租户隔离（默认关闭，兼容单令牌 beta）。
     pub multi_tenant: bool,
+    /// 单租户每分钟请求上限（0 表示不限流）。
+    pub rate_limit_per_min: i64,
+}
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_ms: i64,
 }
 
 struct Server {
@@ -51,6 +64,13 @@ struct Server {
     web_dir: Option<PathBuf>,
     service: &'static str,
     multi_tenant: bool,
+    rate_limit_per_min: i64,
+    started_ms: i64,
+    last_settle_ms: Arc<AtomicI64>,
+    settled_total: AtomicI64,
+    buckets: Mutex<HashMap<String, TokenBucket>>,
+    requests_total: AtomicI64,
+    requests_limited: AtomicI64,
     stop: Arc<AtomicBool>,
 }
 
@@ -58,6 +78,8 @@ struct Server {
 pub struct RunningServer {
     pub port: u16,
     pub token: Option<String>,
+    store: Arc<Store>,
+    last_settle_ms: Arc<AtomicI64>,
     stop: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
@@ -71,6 +93,23 @@ impl RunningServer {
     pub fn wait(self) {
         let _ = self.handle.join();
     }
+
+    /// 测试辅助：让下一次请求立即触发订阅到期结算，无需等待节流窗口。
+    pub fn force_settle_on_next_request(&self) {
+        self.last_settle_ms.store(0, Ordering::Relaxed);
+    }
+
+    /// 测试辅助：读取底层仓储句柄（与运行中的服务共享同一 SQLite WAL 库）。
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// 启动 HTTP 服务并阻塞直到进程退出。返回实际监听端口（port=0 时由系统分配）。
@@ -144,6 +183,24 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
         );
     }
 
+    // M3-D：启动即结算一次到期订阅（试用/活跃过期及期末取消），保证重启后配额立即生效。
+    let boot_ms = now_ms();
+    let boot_settled = match store.settle_due_subscriptions(boot_ms) {
+        Ok(report) => {
+            if report.settled > 0 {
+                eprintln!(
+                    "[{}] startup settlement: {} due subscription(s)",
+                    options.service, report.settled
+                );
+            }
+            report.settled
+        }
+        Err(e) => {
+            eprintln!("[{}] startup settlement failed: {e}", options.service);
+            0
+        }
+    };
+
     let listener = TcpListener::bind((host, options.port))
         .map_err(|e| format!("bind {}:{} failed: {e}", options.host, options.port))?;
     listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
@@ -158,14 +215,22 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
+    let last_settle_ms = Arc::new(AtomicI64::new(boot_ms));
     let server = Arc::new(Server {
-        store,
+        store: Arc::clone(&store),
         runtime,
         decision_sink,
         token: token.clone(),
         web_dir: options.web_dir,
         service: options.service,
         multi_tenant: options.multi_tenant,
+        rate_limit_per_min: options.rate_limit_per_min,
+        started_ms: boot_ms,
+        last_settle_ms: Arc::clone(&last_settle_ms),
+        settled_total: AtomicI64::new(boot_settled),
+        buckets: Mutex::new(HashMap::new()),
+        requests_total: AtomicI64::new(0),
+        requests_limited: AtomicI64::new(0),
         stop: Arc::clone(&stop),
     });
     let stop_thread = Arc::clone(&stop);
@@ -188,6 +253,8 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
     Ok(RunningServer {
         port,
         token,
+        store,
+        last_settle_ms,
         stop,
         handle,
     })
@@ -198,6 +265,7 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
 /// 用法：
 ///   nexus-server serve [--host 127.0.0.1] [--port 17625] [--token T]
 ///                     [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]
+///                     [--rate-limit-per-min N]
 ///   nexus-server cloud [--host 0.0.0.0] [--port 17626] [--multi-tenant] ...
 ///                     （非环回强制 Bearer token；--multi-tenant 启用用户级令牌与租户隔离）
 pub fn dispatch(args: &[String], service: &'static str) -> i32 {
@@ -211,6 +279,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
     let mut token = None;
     let mut web_dir = None;
     let mut multi_tenant = false;
+    let mut rate_limit_per_min = DEFAULT_RATE_LIMIT_PER_MIN;
     let mut engine = EngineOptions::portable_defaults();
     let mut index = 0;
     while index < args.len() {
@@ -241,6 +310,13 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
             },
             "token" => token = Some(value.clone()),
             "web-dir" => web_dir = Some(PathBuf::from(value)),
+            "rate-limit-per-min" => match value.parse::<i64>() {
+                Ok(n) if n >= 0 => rate_limit_per_min = n,
+                _ => {
+                    eprintln!("invalid --rate-limit-per-min {value}");
+                    return 2;
+                }
+            },
             "db" => engine.db_path = PathBuf::from(value),
             "config" => engine.config_path = Some(PathBuf::from(value)),
             "workspace" => engine.workspace_root = PathBuf::from(value),
@@ -260,6 +336,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
         engine,
         service,
         multi_tenant,
+        rate_limit_per_min,
     }) {
         Ok(_) => 0,
         Err(e) => {
@@ -272,7 +349,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
 fn usage(service: &str) {
     eprintln!(
         "usage: nexus-server {service} [--host HOST] [--port PORT] [--token TOKEN] [--multi-tenant]\n  \
-         [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]"
+         [--rate-limit-per-min N] [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]"
     );
 }
 
@@ -384,6 +461,17 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+    write_response_with(stream, status, content_type, body, "")
+}
+
+/// `extra_headers`（非空时须以 `\r\n` 结尾）用于 `Retry-After`、`Content-Disposition` 等。
+fn write_response_with(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &str,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -395,11 +483,12 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         _ => "Unknown",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization,Content-Type\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization,Content-Type\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\n{extra_headers}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -410,6 +499,20 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
 fn write_json(stream: &mut TcpStream, status: u16, value: &Value) -> std::io::Result<()> {
     let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     write_response(stream, status, "application/json; charset=utf-8", &body)
+}
+
+/// CSV 单元格：防公式注入（'=','+','-','@' 前置单引号）并转义引号/逗号/换行。
+fn csv_text(value: &str) -> String {
+    let safe = if matches!(value.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r')) {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    };
+    if safe.contains(',') || safe.contains('"') || safe.contains('\r') || safe.contains('\n') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
 }
 
 fn json_error(stream: &mut TcpStream, status: u16, msg: &str) -> std::io::Result<()> {
@@ -513,6 +616,61 @@ impl Server {
         Ok(None)
     }
 
+    /// M3-D1：请求节流的到期订阅结算（默认 60s 一次，CAS 保证只跑一个线程）。
+    fn maybe_settle_due(&self) {
+        let now = now_ms();
+        let last = self.last_settle_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < SETTLE_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_settle_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        match self.store.settle_due_subscriptions(now) {
+            Ok(report) => {
+                if report.settled > 0 {
+                    self.settled_total.fetch_add(report.settled, Ordering::Relaxed);
+                    eprintln!(
+                        "[{}] settled {} due subscription(s)",
+                        self.service, report.settled
+                    );
+                }
+            }
+            Err(e) => eprintln!("[{}] settle due subscriptions failed: {e}", self.service),
+        }
+    }
+
+    /// M3-D3：按租户令牌桶限流；返回 `Some(retry_after_secs)` 时应回 429。
+    fn rate_limited(&self, tenant: &str) -> Option<u64> {
+        if self.rate_limit_per_min <= 0 {
+            return None;
+        }
+        let now = now_ms();
+        let capacity = self.rate_limit_per_min as f64;
+        let refill_per_ms = capacity / 60_000.0;
+        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = buckets
+            .entry(tenant.to_owned())
+            .or_insert(TokenBucket {
+                tokens: capacity,
+                last_ms: now,
+            });
+        let elapsed = (now - bucket.last_ms).max(0) as f64;
+        bucket.tokens = (bucket.tokens + elapsed * refill_per_ms).min(capacity);
+        bucket.last_ms = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            None
+        } else {
+            let needed = 1.0 - bucket.tokens;
+            Some(((needed / refill_per_ms) / 1000.0).ceil().max(1.0) as u64)
+        }
+    }
+
     fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
         let Some(req) = read_request(&mut stream) else {
             return Ok(());
@@ -520,11 +678,17 @@ impl Server {
         if req.method == "OPTIONS" {
             return write_response(&mut stream, 204, "text/plain", &[]);
         }
+        self.maybe_settle_due();
         if req.path == "/healthz" {
             return write_json(
                 &mut stream,
                 200,
-                &json!({"ok": true, "kernel_alive": true, "service": self.service}),
+                &json!({
+                    "ok": true,
+                    "kernel_alive": true,
+                    "service": self.service,
+                    "schema_version": self.store.user_version().unwrap_or(0),
+                }),
             );
         }
         // 管理后台静态壳免鉴权（页面本身不含数据，所有 /api/admin/* 仍需 Bearer token）
@@ -538,6 +702,23 @@ impl Server {
         };
         if req.path.starts_with("/api/admin/") && !principal.is_admin() {
             return json_error(&mut stream, 403, "admin role required");
+        }
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        // 诊断端点始终可用，便于限流时排查运行态。
+        if req.path != "/api/admin/health"
+            && let Some(retry) = self.rate_limited(&principal.tenant_id)
+        {
+            self.requests_limited.fetch_add(1, Ordering::Relaxed);
+            let extra = format!("Retry-After: {retry}\r\n");
+            let body = serde_json::to_vec(&json!({"ok": false, "error": "tenant rate limit exceeded"}))
+                .unwrap_or_default();
+            return write_response_with(
+                &mut stream,
+                429,
+                "application/json; charset=utf-8",
+                &body,
+                &extra,
+            );
         }
         if req.path.starts_with("/api/") {
             return self.handle_api(&mut stream, &req, &principal);
@@ -771,6 +952,8 @@ impl Server {
                 }
             }
             ("GET", "/api/admin/billing") => self.admin_billing(stream, req, principal),
+            ("GET", "/api/admin/billing/export") => self.admin_billing_export(stream, req, principal),
+            ("GET", "/api/admin/health") => self.admin_health(stream),
             // ---------- M3-C 订阅生命周期与转化指标 ----------
             ("GET", "/api/admin/subscriptions") => {
                 match self.admin_scope_tenant(req, principal) {
@@ -801,6 +984,26 @@ impl Server {
                         200,
                         &serde_json::to_value(value).unwrap_or_default(),
                     ),
+                    Err(e) => json_error(stream, 500, &e.to_string()),
+                }
+            }
+            ("POST", "/api/admin/subscriptions/settle") => {
+                if principal.role != ROLE_OWNER {
+                    return json_error(stream, 403, "owner role required for settlement");
+                }
+                let now = now_ms();
+                match store.settle_due_subscriptions(now) {
+                    Ok(report) => {
+                        self.last_settle_ms.store(now, Ordering::Relaxed);
+                        self.settled_total.fetch_add(report.settled, Ordering::Relaxed);
+                        write_json(
+                            stream,
+                            200,
+                            &json!({
+                                "ok": true, "settled": report.settled, "events": report.events,
+                            }),
+                        )
+                    }
                     Err(e) => json_error(stream, 500, &e.to_string()),
                 }
             }
@@ -1320,6 +1523,88 @@ impl Server {
         }
     }
 
+    /// M3-D3：运行态诊断（鉴权后可用；限流时不拦截，便于排查）。
+    fn admin_health(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        let now = now_ms();
+        let tenants_total = self.store.list_tenants().map(|t| t.len() as i64).unwrap_or(0);
+        let subscriptions = self.store.metrics_snapshot().ok();
+        write_json(
+            stream,
+            200,
+            &json!({
+                "ok": true,
+                "kernel_alive": true,
+                "service": self.service,
+                "schema_version": self.store.user_version().unwrap_or(0),
+                "uptime_ms": (now - self.started_ms).max(0),
+                "multi_tenant": self.multi_tenant,
+                "rate_limit_per_min": self.rate_limit_per_min,
+                "requests_total": self.requests_total.load(Ordering::Relaxed),
+                "requests_limited": self.requests_limited.load(Ordering::Relaxed),
+                "settled_total": self.settled_total.load(Ordering::Relaxed),
+                "last_settle_ms": self.last_settle_ms.load(Ordering::Relaxed),
+                "tenants_total": tenants_total,
+                "subscriptions": subscriptions,
+            }),
+        )
+    }
+
+    /// M3-D2：账单明细 CSV 导出（UTF-8 BOM，Excel 直接打开不乱码）。
+    /// owner 可跨租户，普通 admin 仅限本租户；复用 `usage_entries`。
+    fn admin_billing_export(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let (_, month) = utc_day_month();
+        let period = req.query("period").unwrap_or(&month);
+        let is_period = |p: &str| {
+            p.len() == 7
+                && p.as_bytes()[4] == b'-'
+                && p.bytes()
+                    .enumerate()
+                    .all(|(i, b)| b.is_ascii_digit() || i == 4)
+                && matches!(&p[5..7], "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12")
+        };
+        if !is_period(period) {
+            return json_error(stream, 400, "period must be YYYY-MM");
+        }
+        let tenant_id = match self.admin_scope_tenant(req, principal) {
+            Ok(Some(t)) => t,
+            Ok(None) => &principal.tenant_id,
+            Err(msg) => return json_error(stream, 403, msg),
+        };
+        let entries = match self.store.usage_entries(tenant_id, period, 100_000) {
+            Ok(rows) => rows,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let mut csv = String::from("\u{feff}");
+        csv.push_str("day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms\r\n");
+        for entry in entries {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{}\r\n",
+                csv_text(&entry.day),
+                csv_text(&entry.task_code),
+                entry.tokens_in,
+                entry.tokens_out,
+                entry.cost_micros,
+                entry.recorded_ms,
+            ));
+        }
+        let extra = format!(
+            "Content-Disposition: attachment; filename=\"billing-{period}-{}.csv\"\r\n",
+            csv_text(tenant_id)
+        );
+        write_response_with(
+            stream,
+            200,
+            "text/csv; charset=utf-8",
+            csv.as_bytes(),
+            &extra,
+        )
+    }
+
     /// M3-B 账单与配额使用率：`?period=YYYY-MM`（默认当月）。
     fn admin_billing(
         &self,
@@ -1329,7 +1614,14 @@ impl Server {
     ) -> std::io::Result<()> {
         let (day, month) = utc_day_month();
         let period = req.query("period").unwrap_or(&month);
-        if period.len() != 7 || period.as_bytes()[4] != b'-' {
+        if period.len() != 7
+            || period.as_bytes()[4] != b'-'
+            || !period.bytes().enumerate().all(|(i, b)| b.is_ascii_digit() || i == 4)
+            || !matches!(
+                &period[5..7],
+                "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10" | "11" | "12"
+            )
+        {
             return json_error(stream, 400, "period must be YYYY-MM");
         }
         let tenant_id = match self.admin_scope_tenant(req, principal) {

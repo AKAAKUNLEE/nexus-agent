@@ -49,4 +49,15 @@
 
 访问管理后台：`nexus-server --cloud --multi-tenant --web-dir ..\apps\web\dist` 启动后浏览器打开 `http://<host>:17626/admin`，粘贴 owner/admin 令牌（首次启动 stderr 的一次性 `nt_...` 引导令牌）即可查看指标与操作订阅。owner 可管理全平台，普通 admin 仅本租户；`/api/admin/metrics` 仅 owner 可见。
 
-M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/admin/metrics` 与 `/api/admin/events` 达成；尚未实现在线支付、发票导出与 TLS 反向代理。
+M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/admin/metrics` 与 `/api/admin/events` 达成；尚未实现在线支付、TLS 反向代理。
+
+## M3-D 生产化加固（v0.4.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 15 | `Store::settle_due_subscriptions` 扫描试用/活跃到期与期末取消到期订阅，写 `trial_expired`/`renewal_due`/`canceled` 并幂等生效降级 | 通过 | `subscription_repo.rs::settle_due_subscriptions_covers_trial_renewal_and_period_end_cancel` |
+| 16 | 服务启动、请求节流（60s）与显式 `POST /api/admin/subscriptions/settle`（owner）三种触发 | 通过 | `tests/production_hardening.rs::subscription_due_settlement_startup_endpoint_and_request_throttle` |
+| 17 | 账单 CSV 导出（UTF-8 BOM、公式注入转义、owner 跨租户/admin 本租户） | 通过 | `tests/production_hardening.rs::billing_csv_export_bom_scope_and_formula_escaping`、`apps/web/public/admin.html` 导出按钮 |
+| 18 | 租户令牌桶限流（429 + `Retry-After`，`--rate-limit-per-min` 可调、按租户隔离）与运行态诊断 `/api/admin/health`、`/healthz` `schema_version` | 通过 | `tests/production_hardening.rs::tenant_rate_limit_and_admin_health_diagnostics` |
+
+运维提示：`--rate-limit-per-min 0` 可关闭限流；管理后台 `/admin` 概览页展示 `schema_version`、限流与 429 计数、已结算订阅数，订阅页提供「立即结算到期」，账单页提供「导出 CSV」。

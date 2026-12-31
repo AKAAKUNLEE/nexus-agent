@@ -15,6 +15,7 @@
 - **云端多租户（M3-A）**：schema v3 租户/用户/令牌表、SHA-256 令牌摘要、用户级 Bearer 鉴权、任务与账本按租户隔离、管理员 REST 面（`/api/admin/*`）。
 - **套餐配额与计量计费（M3-B）**：schema v4 `plan_quotas` / `tenant_usage_daily`，日任务数、月 token、月费用配额门禁（超限 402），按任务幂等记账与 `/api/admin/billing` 账单查询。
 - **订阅生命周期与管理后台（M3-C）**：schema v5 `subscriptions` / `billing_events`，`trial|active|past_due|canceled` 状态机、欠费/取消自动降级 `free` 配额、续费与转化/流失指标，以及 `/admin` 零构建单页云端管理后台。
+- **生产化加固（M3-D）**：订阅到期自动结算（启动/60s 节流/显式端点）、UTF-8 BOM 账单 CSV 导出、按租户令牌桶限流（`429 + Retry-After`，`--rate-limit-per-min` 可调）、`/api/admin/health` 运行态诊断与 `/healthz` `schema_version`。
 
 ## 形态与状态
 
@@ -50,7 +51,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 产物：
 
-- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.3.0_x64-setup.exe`
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.4.0_x64-setup.exe`
 - `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
 
 ## 快速使用
@@ -80,11 +81,12 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 .\nexus-server.exe --serve --port 17625 --web-dir ..\apps\web\dist --db Data\nexus.db
 .\nexus-server.exe --cloud --port 17626 --token <TOKEN> --db Data\nexus.db
 .\nexus-server.exe --cloud --multi-tenant --port 17626 --db Data\nexus.db
+.\nexus-server.exe --cloud --multi-tenant --rate-limit-per-min 300 --port 17626 --db Data\nexus.db
 ```
 
-默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。加 `--web-dir ..\apps\web\dist` 后浏览器访问 `/admin` 即进入云端管理后台（指标、订阅、账单、事件、租户令牌），输入 owner/admin 令牌即可操作。
+默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz`（含 `schema_version`）与 `OPTIONS` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。加 `--web-dir ..\apps\web\dist` 后浏览器访问 `/admin` 即进入云端管理后台（指标、订阅、账单 CSV 导出、事件、租户令牌、运行态诊断），输入 owner/admin 令牌即可操作。
 
-HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。详见 [协议与网关契约](docs/protocol.md)。
+HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）；管理面含 `POST /api/admin/subscriptions/settle`（到期结算）、`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=`（UTF-8 BOM CSV）、`GET /api/admin/health`（运行态诊断）与 `GET /api/admin/metrics`。超限回 `402`（配额）或 `429 + Retry-After`（租户限流）。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。详见 [协议与网关契约](docs/protocol.md)。
 
 ### 桌面壳
 

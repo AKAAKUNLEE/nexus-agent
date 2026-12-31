@@ -100,6 +100,7 @@ fn serve_rest_lifecycle_bundle_and_spa() {
         engine: engine_options(&ws, &config),
         service: "local-web",
         multi_tenant: false,
+        rate_limit_per_min: 0,
     })
     .expect("spawn serve");
     let port = running.port;
@@ -226,6 +227,7 @@ fn serve_sse_emits_event_v1_frames_and_enforces_bearer() {
         engine: engine_options(&ws, &config),
         service: "cloud",
         multi_tenant: false,
+        rate_limit_per_min: 0,
     })
     .expect("spawn serve");
     let port = running.port;
@@ -287,6 +289,7 @@ fn serve_approval_resolve_via_http() {
         engine: engine_options(&ws, &config),
         service: "local-web",
         multi_tenant: false,
+        rate_limit_per_min: 0,
     })
     .expect("spawn serve");
     let port = running.port;
@@ -362,6 +365,7 @@ fn serve_non_loopback_generates_token() {
         engine: engine_options(&ws, &config),
         service: "cloud",
         multi_tenant: false,
+        rate_limit_per_min: 0,
     })
     .expect("spawn lan serve");
     let tok = running.token.clone().expect("LAN bind must generate token");

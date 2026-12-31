@@ -26,9 +26,10 @@ pub use billing_repo::{
 };
 pub use error::{Result, StoreError};
 pub use subscription_repo::{
-    DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED, EVENT_RENEWED,
-    EVENT_TRIAL_STARTED, MetricsSnapshot, SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL,
-    Subscription, BillingEvent, default_price_micros, valid_status,
+    DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED, EVENT_RENEWAL_DUE,
+    EVENT_RENEWED, EVENT_TRIAL_EXPIRED, EVENT_TRIAL_STARTED, MetricsSnapshot, SettlementReport,
+    SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL, Subscription, BillingEvent,
+    default_price_micros, valid_status,
 };
 pub use task_repo::{Session, SubTaskRow, TaskSummary};
 pub use tenant_repo::{

@@ -172,3 +172,10 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 指标口径：付费租户 = `active` 且月价 > 0；MRR = 活跃付费订阅月价之和；转化率 = 付费租户 / 租户总数；流失率 = `canceled` 事件数 / (租户总数 + `canceled` 事件数)。
 
 `GET /admin`（`--web-dir` 指向 `apps/web` 或含 `admin.html` 的目录）返回零构建单页管理后台壳，页面本身免鉴权且不含业务数据；所有数据请求经 `/api/admin/*` 携带 owner/admin Bearer 令牌。
+
+### 生产化加固（M3-D）
+
+- **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
+- **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
+- **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`requests_total`、`requests_limited`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 新增 `schema_version` 字段（当前 5）。
