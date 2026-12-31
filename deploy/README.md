@@ -1,4 +1,4 @@
-# 部署样例（M6-C / M7-C）
+# 部署样例（M6-C / M7-C / M8-D）
 
 `deploy/` 提供三种常见部署形态，均围绕同一个 `nexus-server` 内核展开：
 
@@ -49,3 +49,9 @@ M7 起 `doctor` 额外检查 `alert_silences`（配置/当前生效窗口数）�
 `POST /api/admin/alerts/silences` 静默告警，通过 `POST /api/admin/alerts/retry`
 立即补投，合规导出使用 `GET /api/admin/audit/export` 与
 `GET /api/admin/alerts/events/export`（UTF-8 BOM CSV）。
+
+M8 起 `doctor` 额外检查 `agent_memory`（记忆/经验/重规划账本规模）与
+`agent_skills`（沉淀技能及待审批数；存在待审批技能时返回 warn）。
+自适应执行经 `POST /api/adaptive` 受理（异步 202，返回基础任务码），
+记忆/技能经 `/api/memories`、`/api/skills`、`/api/skills/enable` 管理；
+多租户模式下记忆强制租户作用域，技能启用要求 owner/admin 权限。

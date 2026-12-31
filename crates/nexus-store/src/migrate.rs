@@ -45,6 +45,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         sql: SCHEMA_V8,
     },
+    Migration {
+        version: 9,
+        sql: SCHEMA_V9,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -325,6 +329,68 @@ CREATE TABLE IF NOT EXISTS alert_deliveries (
     UNIQUE(event_seq, url)
 );
 CREATE INDEX IF NOT EXISTS idx_alert_deliveries_due ON alert_deliveries(next_try_ms, attempts);
+"#;
+
+/// v9：自适应智能层——跨任务记忆、轨迹经验、可复用技能与重规划记录（M8-A）。
+///
+/// - `agent_memories`：可检索的事实/教训/偏好/工具提示，供上下文注入；
+/// - `agent_experiences`：按成败提炼的轨迹经验，供动态规划与自修复诊断；
+/// - `agent_skills`：从成功轨迹沉淀的技能；`enabled=0` 表示待审批，绝不自动放行；
+/// - `agent_replans`：每次重规划的轮次、触发原因与生成计划，用于审计与回放。
+const SCHEMA_V9: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_memories (
+    id          TEXT PRIMARY KEY,
+    scope       TEXT NOT NULL DEFAULT 'global',
+    tenant_id   TEXT NOT NULL DEFAULT '',
+    task_code   TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL DEFAULT 'lesson',
+    title       TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    tags_json   TEXT NOT NULL DEFAULT '[]',
+    score       REAL NOT NULL DEFAULT 1.0,
+    hits        INTEGER NOT NULL DEFAULT 0,
+    created_ms  INTEGER NOT NULL,
+    updated_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_memories_scope ON agent_memories(scope, tenant_id, updated_ms);
+CREATE TABLE IF NOT EXISTS agent_experiences (
+    id          TEXT PRIMARY KEY,
+    task_code   TEXT NOT NULL,
+    goal        TEXT NOT NULL,
+    role        TEXT NOT NULL DEFAULT '',
+    outcome     TEXT NOT NULL,
+    diagnostic  TEXT NOT NULL DEFAULT '',
+    lesson      TEXT NOT NULL DEFAULT '',
+    tags_json   TEXT NOT NULL DEFAULT '[]',
+    created_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_experiences_outcome ON agent_experiences(outcome, created_ms);
+CREATE TABLE IF NOT EXISTS agent_skills (
+    id                 TEXT PRIMARY KEY,
+    name               TEXT NOT NULL UNIQUE,
+    description        TEXT NOT NULL DEFAULT '',
+    trigger_tags_json  TEXT NOT NULL DEFAULT '[]',
+    steps_json         TEXT NOT NULL DEFAULT '[]',
+    required_perms     TEXT NOT NULL DEFAULT 'read',
+    risk               TEXT NOT NULL DEFAULT 'low',
+    approval_required  INTEGER NOT NULL DEFAULT 1,
+    source_task_code   TEXT NOT NULL DEFAULT '',
+    success_count      INTEGER NOT NULL DEFAULT 0,
+    enabled            INTEGER NOT NULL DEFAULT 0,
+    created_ms         INTEGER NOT NULL,
+    updated_ms         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_skills_enabled ON agent_skills(enabled, name);
+CREATE TABLE IF NOT EXISTS agent_replans (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_code   TEXT NOT NULL,
+    round       INTEGER NOT NULL,
+    trigger     TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    plan_json   TEXT NOT NULL DEFAULT '{}',
+    created_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_replans_task ON agent_replans(task_code, round);
 "#;
 
 /// 读取当前 schema 版本。

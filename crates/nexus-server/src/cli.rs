@@ -16,10 +16,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 
-use nexus_protocol::{ResultStatus, TaskBundle, TaskCard, bundle_fingerprint, validate, validate_bundle};
+use nexus_protocol::{
+    ApprovalPolicy, Constraints, Privacy, ResultStatus, TaskBundle, TaskCard, bundle_fingerprint,
+    validate, validate_bundle,
+};
 use nexus_runtime::{
-    ApprovalDecision, ApprovalGate, ApprovalResponder, ChannelGate, PolicyGate, RunOutcome,
-    RuntimeError,
+    AdaptiveOptions, ApprovalDecision, ApprovalGate, ApprovalResponder, ChannelGate, PolicyGate,
+    RunOutcome, RuntimeError,
 };
 use nexus_store::Store;
 use nexus_tools::{HostConfig, ToolHost};
@@ -51,6 +54,11 @@ pub fn dispatch(args: &[String]) -> i32 {
         "audit" => cmd_audit(&parsed),
         "tools" => cmd_tools(),
         "bundle" => cmd_bundle(&parsed),
+        "adaptive" => cmd_adaptive(&parsed),
+        "memory" => cmd_memory(&parsed),
+        "skills" => cmd_skills(&parsed),
+        "skill" => cmd_skill(&parsed),
+        "replans" => cmd_replans(&parsed),
         other => {
             eprintln!("unknown command: {other}");
             usage();
@@ -487,6 +495,293 @@ fn cmd_bundle(parsed: &Parsed) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
+// M8 自适应智能层：adaptive / memory / skills / skill / replans
+// ---------------------------------------------------------------------------
+
+fn engine_from(parsed: &Parsed) -> std::result::Result<crate::engine::Engine, String> {
+    let mut options = EngineOptions::portable_defaults();
+    if let Some(v) = parsed.value("workspace") {
+        options.workspace_root = PathBuf::from(v);
+    }
+    if let Some(v) = parsed.value("db") {
+        options.db_path = PathBuf::from(v);
+    }
+    if let Some(v) = parsed.value("config") {
+        options.config_path = Some(PathBuf::from(v));
+    }
+    let gate: Arc<dyn ApprovalGate> = if parsed.has("yes") {
+        Arc::new(PolicyGate::auto_approve())
+    } else {
+        let (gate, responder) = ChannelGate::pair(options.approval_timeout);
+        spawn_interactive_approval(responder);
+        gate
+    };
+    crate::engine::Engine::open(&options, gate, None).map_err(|e| format!("engine init failed: {e}"))
+}
+
+fn cmd_adaptive(parsed: &Parsed) -> i32 {
+    let Some(goal) = parsed.positionals.first() else {
+        eprintln!("adaptive requires --goal TEXT or positional goal");
+        return 2;
+    };
+    let goal = parsed.value("goal").unwrap_or(goal.as_str());
+    let engine = match engine_from(parsed) {
+        Ok(engine) => engine,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let privacy = match parsed.value("privacy") {
+        Some("byok") => Privacy::Byok,
+        Some("cloud") => Privacy::Cloud,
+        _ => Privacy::Local,
+    };
+    let approval_policy = match parsed.value("approval") {
+        Some("always") => ApprovalPolicy::Always,
+        Some("never") => ApprovalPolicy::Never,
+        _ => ApprovalPolicy::OnHighRisk,
+    };
+    let options = AdaptiveOptions {
+        max_replans: parsed
+            .value("max-replans")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
+        max_review_rounds: parsed
+            .value("max-review-rounds")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
+        self_consistency: parsed
+            .value("self-consistency")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1),
+        allow_llm_plan: !parsed.has("offline-plan"),
+        ..Default::default()
+    };
+    match engine.runtime().run_adaptive(
+        goal,
+        Constraints {
+            privacy,
+            ..Default::default()
+        },
+        approval_policy,
+        &options,
+    ) {
+        Ok(outcome) => {
+            let status = outcome.status;
+            print_json(&json!({
+                "code": outcome.code,
+                "base_code": outcome.base_code,
+                "rounds": outcome.rounds,
+                "status": status,
+                "replans": outcome.replans,
+                "memories_used": outcome.memories_used.iter().map(|m| json!({
+                    "id": m.id, "title": m.title, "hits": m.hits
+                })).collect::<Vec<_>>(),
+                "skills_distilled": outcome.skills_distilled.iter().map(|s| json!({
+                    "id": s.id, "name": s.name, "enabled": s.enabled, "approval_required": s.approval_required
+                })).collect::<Vec<_>>(),
+                "result": outcome.runs.last().map(|r| &r.result),
+            }));
+            if status == ResultStatus::Done { 0 } else { 1 }
+        }
+        Err(RuntimeError::PlanRejected(reason)) => {
+            eprintln!("plan approval rejected: {reason}");
+            1
+        }
+        Err(e) => {
+            eprintln!("adaptive run failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_memory(parsed: &Parsed) -> i32 {
+    let Some(action) = parsed.positionals.first().map(String::as_str) else {
+        eprintln!("memory requires search|save|list|delete");
+        return 2;
+    };
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match action {
+        "search" => {
+            let query = parsed.positionals.get(1).map(String::as_str).unwrap_or("");
+            let limit = parsed.value("limit").and_then(|v| v.parse().ok()).unwrap_or(10);
+            match store.search_agent_memories(query, None, limit) {
+                Ok(rows) => {
+                    print_json(&json!({"count": rows.len(), "memories": rows}));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("memory search: {e}");
+                    1
+                }
+            }
+        }
+        "list" => {
+            let limit = parsed.value("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+            match store.list_agent_memories(parsed.value("scope"), None, limit) {
+                Ok(rows) => {
+                    print_json(&json!({"count": rows.len(), "memories": rows}));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("memory list: {e}");
+                    1
+                }
+            }
+        }
+        "save" => {
+            let (Some(title), Some(content)) = (parsed.value("title"), parsed.value("content")) else {
+                eprintln!("memory save requires --title and --content");
+                return 2;
+            };
+            let input = nexus_store::AgentMemoryInput {
+                id: parsed
+                    .value("id")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("mem-{}", nexus_runtime::planner::short_hash(&format!("{title}{content}")))),
+                scope: parsed.value("scope").unwrap_or("global").to_owned(),
+                tenant_id: parsed.value("tenant").unwrap_or("").to_owned(),
+                task_code: parsed.value("task").unwrap_or("").to_owned(),
+                kind: parsed.value("kind").unwrap_or("lesson").to_owned(),
+                title: title.to_owned(),
+                content: content.to_owned(),
+                tags: parsed
+                    .value("tags")
+                    .map(|s| s.split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect())
+                    .unwrap_or_default(),
+                score: parsed.value("score").and_then(|v| v.parse().ok()).unwrap_or(1.0),
+            };
+            match store.save_agent_memory(input) {
+                Ok(m) => {
+                    print_json(&json!({"memory": m}));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("memory save: {e}");
+                    1
+                }
+            }
+        }
+        "delete" => {
+            let Some(id) = parsed.positionals.get(1) else {
+                eprintln!("memory delete requires ID");
+                return 2;
+            };
+            match store.delete_agent_memory(id) {
+                Ok(true) => {
+                    print_json(&json!({"ok": true, "id": id}));
+                    0
+                }
+                Ok(false) => {
+                    eprintln!("memory not found: {id}");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("memory delete: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown memory action: {other}");
+            2
+        }
+    }
+}
+
+fn cmd_skills(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.list_agent_skills(parsed.has("enabled-only")) {
+        Ok(skills) => {
+            print_json(&json!({"count": skills.len(), "skills": skills}));
+            0
+        }
+        Err(e) => {
+            eprintln!("skills: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_skill(parsed: &Parsed) -> i32 {
+    let Some(action) = parsed.positionals.first().map(String::as_str) else {
+        eprintln!("skill requires enable|disable|delete");
+        return 2;
+    };
+    let Some(name) = parsed.positionals.get(1) else {
+        eprintln!("skill {action} requires NAME or ID");
+        return 2;
+    };
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let result = match action {
+        "enable" => store.set_agent_skill_enabled(name, true),
+        "disable" => store.set_agent_skill_enabled(name, false),
+        "delete" => store.delete_agent_skill(name),
+        other => {
+            eprintln!("unknown skill action: {other}");
+            return 2;
+        }
+    };
+    match result {
+        Ok(true) => {
+            print_json(&json!({"ok": true, "skill": name, "action": action}));
+            0
+        }
+        Ok(false) => {
+            eprintln!("skill not found: {name}");
+            1
+        }
+        Err(e) => {
+            eprintln!("skill {action}: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_replans(parsed: &Parsed) -> i32 {
+    let Some(code) = parsed.positionals.first() else {
+        eprintln!("replans requires a base task code");
+        return 2;
+    };
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.list_agent_replans(code) {
+        Ok(replans) => {
+            print_json(&json!({"count": replans.len(), "replans": replans}));
+            0
+        }
+        Err(e) => {
+            eprintln!("replans: {e}");
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
 
@@ -511,6 +806,11 @@ pub fn usage() {
          export TASK-BUNDLE/v1 (card + status + subtasks + audit)\n  \
          bundle import FILE [--db PATH]  import bundle into a store\n  \
          bundle verify FILE              validate bundle and print fingerprint\n  \
+         adaptive --goal TEXT            natural-language DAG planning + bounded self-repair\n  \
+         [--max-replans N] [--max-review-rounds N] [--self-consistency N] [--offline-plan]\n  \
+         memory search|list|save|delete  manage cross-task memory ledger\n  \
+         skills [--enabled-only] / skill enable|disable|delete NAME\n  \
+         replans CODE                    print adaptive replan ledger as JSON\n  \
          --version | -h               print version / this help"
     );
 }

@@ -102,3 +102,14 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 31 | 合规 CSV 导出（`audit/export` 与 `alerts/events/export`，UTF-8 BOM、公式注入转义、角色范围隔离）与 `doctor` 静默/队列巡检、管理后台「静默与投递」页 | 通过 | `tests/m7_reliability.rs::m7_compliance_csv_export_bom_scope_and_formula_escaping`、`m7_doctor_silences_and_delivery_queue_checks`、`apps/web/public/admin.html` |
 
 运维提示：通过 `POST /api/admin/alerts/silences` 设置维护窗口（规则专属优先），`GET /api/admin/alerts/deliveries` 查看待重试/已耗尽队列，必要时 `POST /api/admin/alerts/retry`（可选 `{"seq": N}`）重置退避并立即补投；合规导出使用 `GET /api/admin/audit/export` 与 `GET /api/admin/alerts/events/export`（UTF-8 BOM CSV，单次上限 50_000 条）。`doctor` 新增 `alert_silences` 与 `alert_deliveries` 检查，存在已耗尽投递时返回 warn。
+
+
+## M8 自适应智能层（v0.9.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 32 | Schema v9：`agent_memories` / `agent_experiences` / `agent_skills` / `agent_replans` 迁移幂等、CRUD、中文 2-gram 与标签打分检索、租户隔离、技能默认待审批 | 通过 | `migrate.rs`、`agent_memory_repo.rs::memory_crud_search_and_hits`、`chinese_bigram_search_and_experience`、`skills_require_approval_and_replans_persist` |
+| 33 | 动态规划与自修复：模型生成 DAG + 离线启发式兜底、失败诊断重规划、评审不通过返工、记忆注入、工具自纠错、自一致性投票、待审批技能沉淀 | 通过 | `planner.rs`、`runtime.rs::run_adaptive`、`executor.rs`、`router.rs::chat_consistent`、`crates/nexus-runtime/tests/m8_adaptive.rs`（6 项） |
+| 34 | CLI/MCP/HTTP 三接口面、doctor 智能层检查、schema v9 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`tests/m8_http.rs`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
+
+运维提示：`nexus-server adaptive --goal "..."` 可直接从自然语言执行；沉淀技能默认待审批，`nexus-server skills` 查看、`nexus-server skill enable <NAME>` 或 `POST /api/skills/enable` 显式启用。多租户模式下记忆写入与自适应执行强制租户作用域，`doctor` 对待审批技能返回 warn。

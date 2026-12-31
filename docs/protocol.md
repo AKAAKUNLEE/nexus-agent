@@ -178,7 +178,7 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
 - **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
 - **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
-- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M7 起当前 8）。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M8 起当前 9）。
 
 ### 安全与可运维性（M4，schema v6）
 
@@ -210,7 +210,7 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **Webhook 投递**：`--alert-webhook URL` 配置全局地址，规则 `webhook_url` 可覆盖。仅允许无凭据、无空白/控制字符的 ASCII `http://host[:port][/path]`（拒绝 `https://` 与 `user:pass@`）；POST JSON 含 `type: "nexus.alert"`、`X-Nexus-Event: nexus.alert` 与规则/指标/值/消息字段，HTTP 状态码记入 `alert_events.webhook_status`（未配置 `0`、失败 `-1`），投递失败不阻塞主服务。规则保存/删除写 `admin_audit`。
 - **权限**：以下告警端点全部仅 `owner` 可访问，admin/member 回 403；诊断端点不受租户限流影响。
 - **指标与健康扩展**：`/metrics` 新增 `nexus_server_alert_rules_total`、`nexus_server_alert_events_total`、`nexus_server_alert_webhook_configured`；`/api/admin/health` 新增 `alert_rules`、`alert_events`、`alert_webhook_configured`。
-- **健康巡检 CLI**：`nexus-server doctor [--db PATH] [--config PATH] [--json]` 全程只读（只读连接，不触发自动迁移），检查数据库存在性、`PRAGMA integrity_check`、`user_version`（M7 起期望 8）、`journal_mode`、页面/文件大小与 WAL 比例、过期令牌、欠费订阅、待决审批、告警规则/事件、静默窗口与失败投递队列、模型配置；stdout 单行 JSON 报告，退出码 `0`=正常、`1`=警告、`2`=错误。`deploy/` 提供 Dockerfile、docker-compose、systemd 与 Windows 计划任务样例。
+- **健康巡检 CLI**：`nexus-server doctor [--db PATH] [--config PATH] [--json]` 全程只读（只读连接，不触发自动迁移），检查数据库存在性、`PRAGMA integrity_check`、`user_version`（M8 起期望 9）、`journal_mode`、页面/文件大小与 WAL 比例、过期令牌、欠费订阅、待决审批、告警规则/事件、静默窗口与失败投递队列、自适应记忆/经验/重规划/技能账本、模型配置；stdout 单行 JSON 报告，退出码 `0`=正常、`1`=警告、`2`=错误。`deploy/` 提供 Dockerfile、docker-compose、systemd 与 Windows 计划任务样例。
 
 | 端点 | 方法 | 说明 |
 |---|---|---|
@@ -236,3 +236,22 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 | `/api/admin/alerts/retry` | POST | 补投到期队列；可选 `{"seq": N}` 重置单条退避 |
 | `/api/admin/alerts/events/export` | GET | 告警事件合规 CSV 导出（`rule_id`、`limit`，owner 独占） |
 | `/api/admin/audit/export` | GET | 管理审计合规 CSV 导出（`tenant_id`、`action`、`before_seq`、`limit`） |
+
+
+### 自适应智能层与记忆/技能账本（M8，schema v9）
+
+- **Schema v9**：新增 `agent_memories`（`id`、`scope`、`tenant_id`、`task_code`、`kind`、`title`、`content`、`tags_json`、`score`、`hits`、`created_ms`、`updated_ms`）、`agent_experiences`（成败轨迹诊断与教训）、`agent_skills`（`trigger_tags_json`、`steps_json`、`required_perms`、`risk`、`approval_required`、`success_count`、`enabled`）与 `agent_replans`（轮次、触发原因与生成计划）。
+- **动态规划与有界自修复**：`Runtime::run_adaptive` 从自然语言目标生成 `TASK-CARD/v1`——先在当前隐私链内请求模型输出 DAG JSON（校验失败或离线自动退回确定性启发式分解）；子任务失败时提取错误诊断、评审明确 `REVIEW:REJECT` 时提取返工要求，带诊断重规划（默认最多 2 轮失败重规划 + 2 轮评审返工）。每轮仍完整走协议校验、计划审批、角色权限位与工具审批门禁。
+- **记忆与经验复用**：本地关键词/标签打分检索（ASCII 词 + 中文 2-gram，标签权 4 / 标题权 2 / 正文权 1，乘以记忆权重并累计 `hits`），注入 system 上下文；多租户服务强制 `tenant` 作用域，绝不因记忆复用出网或跨租户泄漏。
+- **推理与工具纠错**：`Router::chat_consistent` 在终答轮采样多个候选并按多数票 + 完整性择优，usage/cost 汇总计入预算；工具调用失败（权限不足/参数错误等）时把错误码与原因回喂模型自纠错，轮数上限兜底。
+- **技能沉淀审批门禁**：从成功轨迹的工具调用链提炼候选技能，一律 `enabled=false`、`approval_required=true`，须经显式审批启用；启用后仍受角色权限位与工具级审批约束。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/adaptive` | POST | 自然语言目标自适应执行（`goal`、`privacy`、`approval_policy`、`max_replans`、`max_review_rounds`、`self_consistency`；202 返回 `code`） |
+| `/api/memories` | GET / POST | 关键词检索（`q`、`limit`）或写入记忆（`title`、`content`、`tags`、`kind`、`scope`、`score`；多租户强制 `tenant` 作用域） |
+| `/api/skills` | GET | 列出沉淀技能（`enabled_only=true` 只看已启用） |
+| `/api/skills/enable` | POST | 显式审批启用/停用技能（`{"name", "enabled"}`，member 403） |
+| `/api/replans` | GET | 查询基础任务码的自适应重规划账本（`code`，多租户校验任务归属） |
+
+CLI：`nexus-server adaptive|memory|skills|skill|replans`；MCP：`adaptive_run`、`memory_search`、`memory_save`、`skills_list`、`skill_enable`、`replans_list`。`nexus-server doctor` 新增 `agent_memory`（记忆/经验/重规划数）与 `agent_skills`（沉淀数/待审批数，有待审批为 warn）检查。

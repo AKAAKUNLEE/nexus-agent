@@ -1,0 +1,198 @@
+//! M8 自适应智能层 HTTP 端到端测试：记忆租户隔离、技能审批门禁、重规划查询与自适应任务受理。
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use common::{MockResponse, MockServer, TempWorkspace, write_config};
+use nexus_server::engine::EngineOptions;
+use nexus_server::serve::{ServeOptions, spawn};
+use nexus_store::{MEMORY_SCOPE_TENANT, ROLE_MEMBER, ROLE_OWNER, Store};
+use serde_json::{Value, json};
+
+fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> (u16, Value) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to serve");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let body = body.unwrap_or("");
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(t) = token {
+        head.push_str(&format!("Authorization: Bearer {t}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).expect("write head");
+    stream.write_all(body.as_bytes()).expect("write body");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let (_, content) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("http status");
+    let value = serde_json::from_str(content).unwrap_or_else(|_| json!({"raw": content}));
+    (status, value)
+}
+
+fn setup(tag: &str) -> (TempWorkspace, std::path::PathBuf, u16, MockServer) {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let c = counter.clone();
+    let model = MockServer::start(move |req| {
+        let n = c.fetch_add(1, Ordering::SeqCst);
+        let content = if req.body.contains("你是 NexusAgent 的规划器") {
+            // 关闭 LLM 规划：返回非法 JSON 触发确定性启发式兜底
+            "not a plan"
+        } else if req.body.contains("REVIEW:") || n % 3 == 2 {
+            "REVIEW:PASS 验收通过"
+        } else {
+            "完成子任务"
+        };
+        MockResponse::json(200, common::chat_body(content, 5, 3))
+    });
+    let ws = TempWorkspace::new(tag);
+    let config = write_config(&ws.root, &model.url);
+    let db = ws.root.join("Data").join("nexus.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let running = spawn(ServeOptions {
+        host: "127.0.0.1".into(),
+        port: 0,
+        token: None,
+        web_dir: None,
+        engine: EngineOptions {
+            db_path: db.clone(),
+            config_path: Some(config),
+            workspace_root: ws.root.clone(),
+            approval_timeout: Duration::from_secs(10),
+        },
+        service: "cloud",
+        multi_tenant: true,
+        rate_limit_per_min: 0,
+        token_ttl_days: 0,
+        alert_webhook: String::new(),
+    })
+    .expect("spawn cloud");
+    (ws, db, running.port, model)
+}
+
+fn token_for(db: &Path, tenant: &str, role: &str) -> String {
+    let store = Store::open(db).unwrap();
+    let t = store.create_tenant(tenant, "pro").unwrap();
+    let u = store.create_user(&t.id, &format!("{tenant}-{role}"), role).unwrap();
+    let (_, tok) = store.issue_token(&u.id, "m8").unwrap();
+    tok
+}
+
+#[test]
+fn m8_http_memory_isolation_skills_rbac_and_adaptive_acceptance() {
+    let (_ws, db, port, _model) = setup("m8-http");
+    let owner_a = token_for(&db, "Acme", ROLE_OWNER);
+    let member_a = token_for(&db, "Acme", ROLE_MEMBER);
+    let owner_b = token_for(&db, "Beta", ROLE_OWNER);
+
+    // 1) 记忆写入强制租户作用域，跨租户不可见
+    let (status, body) = http(
+        port,
+        "POST",
+        "/api/memories",
+        Some(&owner_a),
+        Some(&json!({
+            "title": "部署前核对配置",
+            "content": "先检查 model.toml",
+            "tags": ["deploy", "config"],
+            "scope": "global"
+        }).to_string()),
+    );
+    assert_eq!(status, 201, "body={body}");
+    assert_eq!(body["memory"]["scope"], MEMORY_SCOPE_TENANT);
+    assert!(!body["memory"]["tenant_id"].as_str().unwrap().is_empty());
+
+    let (_, found) = http(port, "GET", "/api/memories?q=deploy", Some(&owner_a), None);
+    assert_eq!(found["count"], 1);
+    let (_, hidden) = http(port, "GET", "/api/memories?q=deploy", Some(&owner_b), None);
+    assert_eq!(hidden["count"], 0);
+
+    // 2) 沉淀技能默认待审批；member 不可审批，owner 可启用
+    let store = Store::open(&db).unwrap();
+    store
+        .save_agent_skill(nexus_store::AgentSkillInput {
+            id: "s-http".into(),
+            name: "deploy-check".into(),
+            description: "部署前检查".into(),
+            trigger_tags: vec!["deploy".into()],
+            steps: vec!["fs_read".into()],
+            required_perms: "read".into(),
+            risk: "low".into(),
+            approval_required: true,
+            source_task_code: "seed".into(),
+            enabled: false,
+        })
+        .unwrap();
+    let (_, skills) = http(port, "GET", "/api/skills", Some(&member_a), None);
+    assert_eq!(skills["count"], 1);
+    assert_eq!(skills["skills"][0]["enabled"], false);
+
+    let (status, _) = http(
+        port,
+        "POST",
+        "/api/skills/enable",
+        Some(&member_a),
+        Some(&json!({"name": "deploy-check"}).to_string()),
+    );
+    assert_eq!(status, 403);
+    let (status, _) = http(
+        port,
+        "POST",
+        "/api/skills/enable",
+        Some(&owner_a),
+        Some(&json!({"name": "deploy-check"}).to_string()),
+    );
+    assert_eq!(status, 200);
+    let (_, enabled) = http(port, "GET", "/api/skills?enabled_only=true", Some(&owner_a), None);
+    assert_eq!(enabled["count"], 1);
+
+    // 3) 自适应受理 + 异步落库（记忆、技能、重规划账本）
+    let (status, accepted) = http(
+        port,
+        "POST",
+        "/api/adaptive",
+        Some(&owner_a),
+        Some(&json!({"goal": "部署配置检查", "approval_policy": "never"}).to_string()),
+    );
+    assert_eq!(status, 202, "body={accepted}");
+    assert_eq!(accepted["mode"], "adaptive");
+
+    let mut found_task = false;
+    for _ in 0..40 {
+        let (_, tasks) = http(port, "GET", "/api/tasks", Some(&owner_a), None);
+        if tasks["tasks"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t["code"].as_str().is_some_and(|c| c.starts_with("adaptive-"))))
+        {
+            found_task = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(found_task, "adaptive task should be recorded");
+    let (status, _) = http(port, "GET", "/api/replans?code=unknown", Some(&owner_a), None);
+    assert_eq!(status, 403);
+    let (status, replans) = http(
+        port,
+        "GET",
+        &format!("/api/replans?code={}", accepted["code"].as_str().unwrap()),
+        Some(&owner_a),
+        None,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(replans["count"], 0);
+}

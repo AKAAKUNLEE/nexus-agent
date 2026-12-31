@@ -11,8 +11,14 @@ pub mod config;
 pub mod context;
 pub mod error;
 pub mod executor;
+pub mod planner;
 pub mod roles;
 pub mod runtime;
+
+pub use planner::{
+    AdaptiveOptions, DynamicPlanner, PlanHints, RepairDiagnosis, failure_diagnosis,
+    record_success_learning, review_rejected,
+};
 
 pub use approval::{
     AUDIT_APPROVAL_DECISION, AUDIT_APPROVAL_REQUESTED, ApprovalDecision, ApprovalDecisionSink,
@@ -24,4 +30,4 @@ pub use config::RuntimeConfig;
 pub use error::{Result, RuntimeError};
 pub use executor::{RuntimeExecutor, TaskContext};
 pub use roles::{RiskLevel, RolePolicy, RoleTable, risk_of};
-pub use runtime::{RunOutcome, Runtime};
+pub use runtime::{AdaptiveContext, AdaptiveOutcome, RunOutcome, Runtime};

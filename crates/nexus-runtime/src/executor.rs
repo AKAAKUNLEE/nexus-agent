@@ -31,14 +31,22 @@ use crate::config::RuntimeConfig;
 use crate::context::{self, ContextInput};
 use crate::roles::{RiskLevel, RolePolicy, RoleTable, risk_of};
 
+use crate::planner::AdaptiveOptions;
+
 /// 任务级上下文（runtime 构造时注入）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TaskContext {
     pub task_code: String,
     pub goal: String,
     pub privacy: Privacy,
     pub approval_policy: ApprovalPolicy,
     pub constraints: Constraints,
+    /// 规划期检索到的记忆/经验/技能摘要（M8-C）。
+    pub memory_brief: String,
+    /// 本轮自修复诊断（M8-B；首轮为 None）。
+    pub repair_diagnosis: Option<String>,
+    /// 自适应策略（自纠错、自一致性等开关）。
+    pub adaptive: AdaptiveOptions,
 }
 
 /// agent 执行器：一次任务运行一个实例（router/tools/ledger/gate 跨子任务共享）。
@@ -258,6 +266,8 @@ impl SubTaskExecutor for RuntimeExecutor {
                 checkpoint: req.checkpoint.as_ref(),
                 dependencies: &dependencies,
                 has_tools: !specs.is_empty(),
+                memory_brief: &self.task.memory_brief,
+                repair_diagnosis: self.task.repair_diagnosis.as_deref(),
             },
             &policy,
             self.config.max_context_chars,
@@ -273,6 +283,7 @@ impl SubTaskExecutor for RuntimeExecutor {
         let mut cost_micros = 0u64;
         let mut artifacts: Vec<String> = Vec::new();
         let mut rounds = 0usize;
+        let mut consistency_applied = false;
 
         loop {
             // 1) 上下文复裁（工具轮历史可能超预算）。
@@ -299,6 +310,23 @@ impl SubTaskExecutor for RuntimeExecutor {
             let result = match self.router.chat(&chat_req, None) {
                 Ok(r) => r,
                 Err(e) => return Err(map_model_error(&e)),
+            };
+            // 自一致性：仅在终答轮（无工具调用）触发多候选择优，
+            // usage 按实际调用累加，预算门禁与隐私链均不变。
+            let result = if result.response.tool_calls.is_empty()
+                && !consistency_applied
+                && self.task.adaptive.self_consistency > 1
+            {
+                consistency_applied = true;
+                match self
+                    .router
+                    .chat_consistent(&chat_req, self.task.adaptive.self_consistency as usize)
+                {
+                    Ok(r) => r,
+                    Err(e) => return Err(map_model_error(&e)),
+                }
+            } else {
+                result
             };
             let usage = result.usage;
             self.ledger.accumulate(&req.subtask_id, usage);
@@ -348,8 +376,17 @@ impl SubTaskExecutor for RuntimeExecutor {
                 result.response.content.clone(),
                 result.response.tool_calls.clone(),
             ));
+            let mut failures: Vec<(String, String, String)> = Vec::new();
             for (i, call) in result.response.tool_calls.iter().enumerate() {
                 let outcome = self.dispatch_tool(call, req, &policy);
+                if let Some(err) = outcome.get("error") {
+                    let code = err.get("code").and_then(Value::as_str).unwrap_or("error");
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown tool error");
+                    failures.push((call.tool.clone(), code.to_owned(), message.to_owned()));
+                }
                 // 产物收集：fs_write 成功输出的路径。
                 if call.tool == "fs_write"
                     && let Some(path) = outcome
@@ -364,6 +401,26 @@ impl SubTaskExecutor for RuntimeExecutor {
                     call_id,
                     serde_json::to_string(&outcome).unwrap_or_else(|_| "{}".to_owned()),
                 ));
+            }
+            // 工具纠错（M8-C）：带错误码与原因回喂模型，引导下一轮改参或换路。
+            if self.task.adaptive.tool_self_correct && !failures.is_empty() {
+                let detail = failures
+                    .iter()
+                    .take(3)
+                    .map(|(tool, code, msg)| format!("{tool} [{code}]: {msg}"))
+                    .collect::<Vec<_>>()
+                    .join("；");
+                messages.push(context::tool_correction_message(
+                    &failures[0].0,
+                    &failures[0].1,
+                    &detail,
+                ));
+                self.audit(
+                    "tool.self_correct",
+                    &req.task_code,
+                    &req.subtask_id,
+                    &json!({"round": rounds, "failures": failures}),
+                );
             }
         }
     }

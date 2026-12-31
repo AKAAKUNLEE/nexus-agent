@@ -15,8 +15,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nexus_core::{CancelRegistry, RunReport, Scheduler, SchedulerConfig};
 use nexus_model::Router;
-use nexus_protocol::{Budget, PROTOCOL_VERSION, ResultBlock, ResultStatus, TaskCard, Usage};
-use nexus_store::Store;
+use nexus_protocol::{
+    ApprovalPolicy, Budget, Constraints, PROTOCOL_VERSION, ResultBlock, ResultStatus, TaskCard,
+    Usage,
+};
+use nexus_store::{
+    AgentExperienceInput, AgentMemory, AgentReplan, AgentSkill, OUTCOME_FAILURE, Store,
+};
 use nexus_tools::ToolHost;
 use serde_json::{Value, json};
 
@@ -28,7 +33,34 @@ use crate::budget::BudgetLedger;
 use crate::config::RuntimeConfig;
 use crate::error::{Result, RuntimeError};
 use crate::executor::{RuntimeExecutor, TaskContext};
+use crate::planner::{
+    AdaptiveOptions, DynamicPlanner, RepairDiagnosis, failure_diagnosis, record_success_learning,
+    review_rejected, short_hash,
+};
 use crate::roles::{RiskLevel, RoleTable, risk_of};
+
+/// 自适应运行附加上下文（记忆注入、自修复诊断与策略）。
+#[derive(Debug, Clone, Default)]
+pub struct AdaptiveContext {
+    pub memory_brief: String,
+    pub repair_diagnosis: Option<String>,
+    pub options: AdaptiveOptions,
+}
+
+/// 自适应运行结果：所有轮次、重规划账本、复用记忆与沉淀技能。
+#[derive(Debug)]
+pub struct AdaptiveOutcome {
+    /// 自适应运行的稳定基础码（跨轮次共享，用于关联重规划账本）。
+    pub base_code: String,
+    /// 终态轮次的任务码。
+    pub code: String,
+    pub rounds: usize,
+    pub status: ResultStatus,
+    pub runs: Vec<RunOutcome>,
+    pub replans: Vec<AgentReplan>,
+    pub memories_used: Vec<AgentMemory>,
+    pub skills_distilled: Vec<AgentSkill>,
+}
 
 /// 运行结果：调度报告 + 任务级 RESULT-BLOCK + 计划审批决定。
 #[derive(Debug)]
@@ -93,6 +125,10 @@ impl Runtime {
 
     /// 执行任务卡：落库 → 计划审批 → 调度执行 → RESULT-BLOCK。
     pub fn run(&self, card: &TaskCard) -> Result<RunOutcome> {
+        self.run_with(card, &AdaptiveContext::default())
+    }
+
+    fn run_with(&self, card: &TaskCard, extra: &AdaptiveContext) -> Result<RunOutcome> {
         self.store.insert_task(card)?; // 含协议校验（版本/编码/DAG/预算）
         let approval = self.approve_plan(card)?;
         if !approval.approved {
@@ -104,19 +140,212 @@ impl Runtime {
                     .unwrap_or_else(|| "rejected by approver".to_owned()),
             ));
         }
-        self.execute(card, Some(approval))
+        self.execute(card, Some(approval), extra)
     }
 
     /// 断点续跑：跳过计划审批（此前已批准），工具级/预算门禁保留。
     pub fn resume(&self, code: &str) -> Result<RunOutcome> {
         let card = self.store.get_task(code)?;
-        self.execute(&card, None)
+        self.execute(&card, None, &AdaptiveContext::default())
+    }
+
+    /// 自适应执行（M8）：自然语言目标 → 动态规划 → 执行 → 失败/评审自修复，
+    /// 有界重规划；产出记忆/经验复用与待审批技能候选。
+    ///
+    /// 安全边界：每轮生成的新任务卡仍完整经过协议校验、计划审批、角色权限位
+    /// 和工具级审批；技能沉淀默认 `enabled=false`，不自动获得权限。
+    pub fn run_adaptive(
+        &self,
+        goal: &str,
+        constraints: Constraints,
+        approval_policy: ApprovalPolicy,
+        options: &AdaptiveOptions,
+    ) -> Result<AdaptiveOutcome> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let base_code = options.base_code.clone().unwrap_or_else(|| {
+            format!("adaptive-{}", short_hash(&format!("{goal}:{stamp}")))
+        });
+        let planner = DynamicPlanner::new(Some(self.store.clone()), Some(self.router.clone()));
+        let mut runs = Vec::new();
+        let mut replans = Vec::new();
+        let mut diagnosis: Option<RepairDiagnosis> = None;
+        let mut review_rounds = 0u8;
+        let total_rounds = 1 + options.max_replans as usize;
+
+        for round in 1..=total_rounds {
+            let code = if round == 1 {
+                base_code.clone()
+            } else {
+                format!("{base_code}-r{round}")
+            };
+            let hints = planner.hints(goal, options);
+            let mut card = planner.plan(
+                goal,
+                &code,
+                constraints.clone(),
+                approval_policy,
+                diagnosis.as_ref(),
+                &hints,
+                options.allow_llm_plan && round == 1,
+            );
+            card.constraints = constraints.clone();
+            card.approval_policy = approval_policy;
+            let brief = hints.brief(1200);
+            let extra = AdaptiveContext {
+                memory_brief: brief.clone(),
+                repair_diagnosis: diagnosis
+                    .as_ref()
+                    .map(|d| format!("{}: {}", d.trigger, d.reason)),
+                options: options.clone(),
+            };
+            let _ = self.store.append_audit(
+                "adaptive.plan",
+                Some(&code),
+                None,
+                Some("planner"),
+                &json!({
+                    "goal": goal,
+                    "round": round,
+                    "trigger": diagnosis.as_ref().map(|d| d.trigger.as_str()).unwrap_or("goal"),
+                    "reason": diagnosis.as_ref().map(|d| d.reason.as_str()).unwrap_or(""),
+                    "dag": card.dag.iter().map(|st| json!({
+                        "id": st.id, "role": st.role, "depends_on": st.depends_on
+                    })).collect::<Vec<_>>(),
+                    "memories": hints.memories.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                    "skills": hints.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                }),
+            );
+
+            let outcome = self.run_with(&card, &extra)?;
+            let run_status = outcome.result.status;
+            runs.push(outcome);
+
+            if run_status == ResultStatus::Done {
+                match review_rejected(&self.store, &code) {
+                    None => {
+                        let used_tools = self.used_tools(&code);
+                        let skills = record_success_learning(&self.store, goal, &code, options, &used_tools);
+                        let _ = self.store.append_audit(
+                            "adaptive.done",
+                            Some(&code),
+                            None,
+                            Some("runtime"),
+                            &json!({"round": round, "skills_distilled": skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>()}),
+                        );
+                        return Ok(AdaptiveOutcome {
+                            base_code: base_code.clone(),
+                            code,
+                            rounds: round,
+                            status: ResultStatus::Done,
+                            runs,
+                            replans,
+                            memories_used: hints.memories,
+                            skills_distilled: skills,
+                        });
+                    }
+                    Some(rejection) if review_rounds < options.max_review_rounds => {
+                        review_rounds += 1;
+                        self.save_failure_experience(goal, &code, "review", &rejection);
+                        diagnosis = Some(RepairDiagnosis {
+                            trigger: "review".to_owned(),
+                            round: round as i64,
+                            reason: rejection.clone(),
+                            failed_subtasks: vec!["review".to_owned()],
+                        });
+                        let plan = serde_json::to_value(&card).unwrap_or(Value::Null);
+                        replans.push(self.store.save_agent_replan(
+                            &base_code, round as i64, "review", &rejection, &plan,
+                        )?);
+                    }
+                    Some(rejection) => {
+                        let _ = self.store.append_audit(
+                            "adaptive.exhausted",
+                            Some(&code),
+                            None,
+                            Some("runtime"),
+                            &json!({"round": round, "reason": rejection}),
+                        );
+                        return Ok(AdaptiveOutcome {
+                            base_code: base_code.clone(),
+                            code,
+                            rounds: round,
+                            status: ResultStatus::Failed,
+                            runs,
+                            replans,
+                            memories_used: hints.memories,
+                            skills_distilled: Vec::new(),
+                        });
+                    }
+                }
+            } else {
+                let failed = failure_diagnosis(&self.store, &code);
+                let reason = if failed.is_empty() {
+                    format!("{} subtask(s) failed", runs.last().map(|r| r.report.failed).unwrap_or(0))
+                } else {
+                    failed.join("; ")
+                };
+                self.save_failure_experience(goal, &code, "failure", &reason);
+                diagnosis = Some(RepairDiagnosis {
+                    trigger: "failure".to_owned(),
+                    round: round as i64,
+                    reason: reason.clone(),
+                    failed_subtasks: failed,
+                });
+                let plan = serde_json::to_value(&card).unwrap_or(Value::Null);
+                replans.push(self.store.save_agent_replan(
+                    &base_code, round as i64, "failure", &reason, &plan,
+                )?);
+            }
+        }
+        Ok(AdaptiveOutcome {
+            base_code: base_code.clone(),
+            code: base_code,
+            rounds: runs.len(),
+            status: ResultStatus::Failed,
+            runs,
+            replans,
+            memories_used: Vec::new(),
+            skills_distilled: Vec::new(),
+        })
+    }
+
+    fn save_failure_experience(&self, goal: &str, code: &str, trigger: &str, diagnostic: &str) {
+        let _ = self.store.save_agent_experience(AgentExperienceInput {
+            id: format!("exp-fail-{code}"),
+            task_code: code.to_owned(),
+            goal: goal.to_owned(),
+            role: trigger.to_owned(),
+            outcome: OUTCOME_FAILURE.to_owned(),
+            diagnostic: diagnostic.to_owned(),
+            lesson: format!("触发 {trigger} 自修复：{diagnostic}"),
+            tags: crate::planner::keyword_tags(goal),
+        });
+    }
+
+    fn used_tools(&self, code: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(entries) = self.store.query_audit(Some(code), Some("tool_call"), 500) {
+            for e in entries {
+                let ok = e.payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                if ok
+                    && let Some(tool) = e.payload.get("tool").and_then(Value::as_str)
+                    && !out.iter().any(|t| t == tool)
+                {
+                    out.push(tool.to_owned());
+                }
+            }
+        }
+        out
     }
 
     fn execute(
         &self,
         card: &TaskCard,
         plan_approval: Option<ApprovalDecision>,
+        extra: &AdaptiveContext,
     ) -> Result<RunOutcome> {
         let budgets: HashMap<String, Budget> = card
             .dag
@@ -139,6 +368,9 @@ impl Runtime {
                 privacy: card.constraints.privacy,
                 approval_policy: card.approval_policy,
                 constraints: card.constraints.clone(),
+                memory_brief: extra.memory_brief.clone(),
+                repair_diagnosis: extra.repair_diagnosis.clone(),
+                adaptive: extra.options.clone(),
             },
         );
         // 注入常驻取消登记表：壳层可在执行期间随时请求取消（T8）。

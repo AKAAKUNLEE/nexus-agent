@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nexus-protocol",
  "nexus-store",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-model"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nexus-protocol",
  "nexus-store",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-protocol"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-runtime"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nexus-core",
  "nexus-model",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-server"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nexus-model",
  "nexus-protocol",
@@ -700,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-store"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nexus-protocol",
  "rusqlite",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-tools"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "nexus-protocol",
  "nexus-store",

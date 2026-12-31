@@ -23,8 +23,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use nexus_model::{AUDIT_MODEL_CALL, ModelConfig, default_config_path};
-use nexus_protocol::{TaskCard, validate};
-use nexus_runtime::{ApprovalDecision, ApprovalRequest, ApprovalResponder, Runtime, RuntimeError};
+use nexus_protocol::{ApprovalPolicy, Constraints, Privacy, TaskCard, validate};
+use nexus_runtime::{
+    AdaptiveOptions, ApprovalDecision, ApprovalRequest, ApprovalResponder, Runtime, RuntimeError,
+};
 use nexus_store::{AuditEntry, Store, StoreError, SubTaskRow};
 use nexus_tools::{HostConfig, ToolHost};
 use serde_json::{Value, json};
@@ -219,6 +221,7 @@ impl Session {
             .unwrap_or_else(|| json!({}));
         match name {
             "task_run" => self.tool_task_run(id, &args),
+            "adaptive_run" => self.tool_adaptive_run(id, &args),
             "task_resume" => self.tool_task_resume(id, &args),
             "task_status" => {
                 let Some(code) = str_param(&args, "code") else {
@@ -321,6 +324,72 @@ impl Session {
                     self.respond_tool(id, self.tool_config_set(section, key, value)),
                 ))
             }
+            // M8 自适应智能层工具面（同步读写账本）
+            "memory_search" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(10)
+                    .clamp(1, 50) as usize;
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.tool_memory_search(query, limit),
+                )))
+            }
+            "memory_save" => Some(Outgoing::Frame(self.respond_tool(
+                id,
+                self.tool_memory_save(&args),
+            ))),
+            "skills_list" => {
+                let enabled_only = args
+                    .get("enabled_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_agent_skills(enabled_only)
+                        .map(|skills| json!({"count": skills.len(), "skills": skills}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
+            "skill_enable" => {
+                let Some(name) = str_param(&args, "name") else {
+                    return Some(Outgoing::Frame(error_response(
+                        id,
+                        -32602,
+                        "missing params.arguments.name",
+                    )));
+                };
+                let enabled = args
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .set_agent_skill_enabled(name, enabled)
+                        .map(|ok| json!({"ok": ok, "name": name, "enabled": enabled}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
+            "replans_list" => {
+                let Some(code) = str_param(&args, "code") else {
+                    return Some(Outgoing::Frame(error_response(
+                        id,
+                        -32602,
+                        "missing params.arguments.code",
+                    )));
+                };
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_agent_replans(code)
+                        .map(|replans| json!({"count": replans.len(), "replans": replans}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
             other => Some(Outgoing::Frame(error_response(
                 id,
                 -32602,
@@ -398,6 +467,131 @@ impl Session {
             let _ = frame_tx.send(InFrame::Worker(msg));
         });
         None
+    }
+
+    /// 派发自适应执行 worker（自然语言目标 → 动态规划 + 有界自修复）。
+    fn tool_adaptive_run(&self, id: Value, args: &Value) -> Option<Outgoing> {
+        let Some(goal) = str_param(args, "goal").map(str::to_owned) else {
+            return Some(Outgoing::Frame(error_response(
+                id,
+                -32602,
+                "missing params.arguments.goal",
+            )));
+        };
+        let Some(runtime) = self.runtime.clone() else {
+            return Some(Outgoing::Frame(ok_response(
+                id,
+                tool_error_result(&self.degraded_message()),
+            )));
+        };
+        let privacy = match str_param(args, "privacy") {
+            Some("byok") => Privacy::Byok,
+            Some("cloud") => Privacy::Cloud,
+            _ => Privacy::Local,
+        };
+        let approval_policy = match str_param(args, "approval_policy") {
+            Some("always") => ApprovalPolicy::Always,
+            Some("never") => ApprovalPolicy::Never,
+            _ => ApprovalPolicy::OnHighRisk,
+        };
+        let options = AdaptiveOptions {
+            max_replans: args
+                .get("max_replans")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .min(6) as u8,
+            max_review_rounds: args
+                .get("max_review_rounds")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .min(6) as u8,
+            self_consistency: args
+                .get("self_consistency")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .min(5) as u8,
+            ..Default::default()
+        };
+        let frame_tx = self.frame_tx.clone();
+        thread::spawn(move || {
+            let result = runtime.run_adaptive(
+                &goal,
+                Constraints {
+                    privacy,
+                    ..Default::default()
+                },
+                approval_policy,
+                &options,
+            );
+            let msg = match result {
+                Ok(outcome) => WorkerMsg::Done(
+                    id,
+                    json!({
+                        "code": outcome.code,
+                        "base_code": outcome.base_code,
+                        "rounds": outcome.rounds,
+                        "status": outcome.status,
+                        "replans": outcome.replans,
+                        "memories_used": outcome.memories_used.iter().map(|m| json!({
+                            "id": m.id, "title": m.title, "hits": m.hits
+                        })).collect::<Vec<_>>(),
+                        "skills_distilled": outcome.skills_distilled.iter().map(|s| json!({
+                            "id": s.id, "name": s.name, "enabled": s.enabled
+                        })).collect::<Vec<_>>(),
+                        "result": outcome.runs.last().map(|r| &r.result),
+                    }),
+                ),
+                Err(err) => classify_runtime_error(id, err),
+            };
+            let _ = frame_tx.send(InFrame::Worker(msg));
+        });
+        None
+    }
+
+    fn tool_memory_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Value, String> {
+        self.store
+            .search_agent_memories(query, None, limit)
+            .map(|memories| json!({"count": memories.len(), "memories": memories}))
+            .map_err(|e| e.to_string())
+    }
+
+    fn tool_memory_save(&self, args: &Value) -> Result<Value, String> {
+        let title = str_param(args, "title").ok_or("missing params.arguments.title")?;
+        let content = str_param(args, "content").ok_or("missing params.arguments.content")?;
+        let tags = args
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let id = str_param(args, "id")
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("mem-{}", nexus_runtime::planner::short_hash(&format!("{title}{content}"))));
+        self.store
+            .save_agent_memory(nexus_store::AgentMemoryInput {
+                id,
+                scope: str_param(args, "scope").unwrap_or("global").to_owned(),
+                tenant_id: str_param(args, "tenant_id").unwrap_or("").to_owned(),
+                task_code: String::new(),
+                kind: str_param(args, "kind").unwrap_or("lesson").to_owned(),
+                title: title.to_owned(),
+                content: content.to_owned(),
+                tags,
+                score: args
+                    .get("score")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0),
+            })
+            .map(|memory| json!({"memory": memory}))
+            .map_err(|e| e.to_string())
     }
 
     /// 同步工具结果 → `tools/call` 响应（Ok → 文本内容；Err → `isError`）。
@@ -897,6 +1091,84 @@ pub fn mcp_tool_specs() -> Vec<Value> {
             "name": "tools_list",
             "description": "列出 agent 可用的内置工具（名称/入参 schema/权限）",
             "inputSchema": { "type": "object", "properties": {} }
+        }),
+        // --- M8 自适应智能层 ---
+        json!({
+            "name": "adaptive_run",
+            "description": "从自然语言目标动态规划 DAG 并有界自修复（失败诊断重规划、评审返工、记忆注入、待审批技能沉淀）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "自然语言目标" },
+                    "privacy": { "type": "string", "enum": ["local", "byok", "cloud"] },
+                    "approval_policy": { "type": "string", "enum": ["on_high_risk", "always", "never"] },
+                    "max_replans": { "type": "integer", "description": "最大重规划轮次，默认 2" },
+                    "max_review_rounds": { "type": "integer", "description": "最大评审返工轮次，默认 2" },
+                    "self_consistency": { "type": "integer", "description": "终答多候选择优数（1=关闭，最大 5）" }
+                },
+                "required": ["goal"]
+            }
+        }),
+        json!({
+            "name": "memory_search",
+            "description": "按关键词/标签检索跨任务记忆与经验（纯本地，隐私链不出网）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "memory_save",
+            "description": "写入一条可复用记忆（title/content/tags/kind/scope）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "content": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "kind": { "type": "string", "enum": ["fact", "lesson", "preference", "tool_hint"] },
+                    "scope": { "type": "string", "enum": ["global", "tenant", "task"] },
+                    "score": { "type": "number" }
+                },
+                "required": ["title", "content"]
+            }
+        }),
+        json!({
+            "name": "skills_list",
+            "description": "列出沉淀的技能（待审批技能 enabled=false）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled_only": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "skill_enable",
+            "description": "显式审批启用/停用沉淀技能（启用后仍受角色权限位与工具审批门禁约束）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "replans_list",
+            "description": "查询某自适应基础任务码的重规划账本",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" }
+                },
+                "required": ["code"]
+            }
         }),
         // --- T8 控制台工具面 ---
         json!({

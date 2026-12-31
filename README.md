@@ -20,6 +20,7 @@
 - **可观测性与数据保留（M5）**：Prometheus `/metrics`、全请求 `X-Request-Id` 追踪、最近请求环形缓冲诊断（`GET /api/admin/requests`）、数据保留清理 CLI（`nexus-server gc`）。
 - **告警、Webhook 与健康巡检（M6，schema v7）**：`alert_rules` / `alert_events` 规则与事件账本、60s 节流采样与冷却去重、owner 独占告警管理 API、轻量 HTTP Webhook 投递（仅无凭据 `http://`）、`nexus-server doctor` 只读巡检与 `deploy/` 容器/systemd/计划任务样例。
 - **告警可靠投递与合规导出（M7，schema v8）**：维护静默窗口（规则专属优先于全平台）、失败 Webhook 持久化重试队列（指数退避、启动/请求/显式补投）、owner 独占静默与投递运维 API、管理审计与告警事件合规 CSV 导出（UTF-8 BOM、公式注入转义、角色范围隔离）及 `doctor` 静默/队列巡检。
+- **自适应智能层（M8，schema v9）**：自然语言目标动态规划 DAG（模型生成 + 离线启发式兜底，全程沿用隐私链）、失败诊断与评审不通过自动重规划返工（有界轮次）、跨任务记忆/经验检索注入、工具调用失败自纠错、终答自一致性多候选择优、成功轨迹沉淀待审批技能；权限位、审批门禁与租户隔离不变。
 
 ## 形态与状态
 
@@ -55,7 +56,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 产物：
 
-- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.8.0_x64-setup.exe`
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.9.0_x64-setup.exe`
 - `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
 
 ## 快速使用
@@ -92,9 +93,9 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 .\nexus-server.exe --cloud --multi-tenant --rate-limit-per-min 300 --token-ttl-days 30 --alert-webhook http://127.0.0.1:9000/nexus-alert --port 17626 --db Data\nexus.db
 ```
 
-默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz`（含 `schema_version`，当前 8）与 `OPTIONS` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。加 `--web-dir ..\apps\web\dist` 后浏览器访问 `/admin` 即进入云端管理后台（指标、订阅、账单 CSV 导出、事件、租户令牌与轮换、操作审计与合规 CSV 导出、请求诊断与 Prometheus 指标拉取、告警中心、静默与投递、运行态诊断），输入 owner/admin 令牌即可操作。
+默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz`（含 `schema_version`，当前 9）与 `OPTIONS` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。加 `--web-dir ..\apps\web\dist` 后浏览器访问 `/admin` 即进入云端管理后台（指标、订阅、账单 CSV 导出、事件、租户令牌与轮换、操作审计与合规 CSV 导出、请求诊断与 Prometheus 指标拉取、告警中心、静默与投递、运行态诊断），输入 owner/admin 令牌即可操作。
 
-HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）；管理面含 `POST /api/admin/subscriptions/settle`（到期结算）、`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=`（UTF-8 BOM CSV）、`GET /api/admin/health`（运行态诊断）、`POST /api/admin/tokens/rotate`（令牌轮换）、`GET /api/admin/audit`（管理操作审计）、`GET /api/admin/audit/export`（审计合规 CSV）、`GET /api/admin/requests`（最近请求诊断）、`GET /api/admin/alerts/rules|events|events/export|silences|deliveries`、`POST /api/admin/alerts/rules|rules/delete|evaluate|test|silences|silences/delete|retry`（owner 独占告警与运维管理）与 `GET /api/admin/metrics`；监控面含 `GET /metrics`（Prometheus 文本，owner/admin 不限流）。所有响应携带 `X-Request-Id`。超限回 `402`（配额）或 `429 + Retry-After`（租户限流）；过期/撤销令牌回 `401`。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。部署样例见 [`deploy/`](deploy/README.md)。详见 [协议与网关契约](docs/protocol.md)。
+HTTP 面：`POST /api/adaptive`（自然语言目标自适应执行，202）、`GET/POST /api/memories`（记忆检索/写入，多租户强制租户作用域）、`GET /api/skills`、`POST /api/skills/enable`（member 不可审批）、`GET /api/replans?code=`；`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）；管理面含 `POST /api/admin/subscriptions/settle`（到期结算）、`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=`（UTF-8 BOM CSV）、`GET /api/admin/health`（运行态诊断）、`POST /api/admin/tokens/rotate`（令牌轮换）、`GET /api/admin/audit`（管理操作审计）、`GET /api/admin/audit/export`（审计合规 CSV）、`GET /api/admin/requests`（最近请求诊断）、`GET /api/admin/alerts/rules|events|events/export|silences|deliveries`、`POST /api/admin/alerts/rules|rules/delete|evaluate|test|silences|silences/delete|retry`（owner 独占告警与运维管理）与 `GET /api/admin/metrics`；监控面含 `GET /metrics`（Prometheus 文本，owner/admin 不限流）。所有响应携带 `X-Request-Id`。超限回 `402`（配额）或 `429 + Retry-After`（租户限流）；过期/撤销令牌回 `401`。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。部署样例见 [`deploy/`](deploy/README.md)。详见 [协议与网关契约](docs/protocol.md)。
 
 ### 桌面壳
 
@@ -110,6 +111,6 @@ HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GE
 - [权限、沙箱与审批模型](docs/security.md)
 - [M1 端到端验收清单](docs/M1-acceptance.md)
 - [M2 四形态同源与云端 beta 验收](docs/M2-acceptance.md)
-- [M3 商业化：多租户与用户级鉴权验收](docs/M3-acceptance.md)（含 M4–M7 验收项）
+- [M3 商业化：多租户与用户级鉴权验收](docs/M3-acceptance.md)（含 M4–M8 验收项）
 - [部署样例（Docker / systemd / 计划任务）](deploy/README.md)
 - 三平台同步与发版：`python scripts/push_all.py "<message>"`（同步 GitHub / Gitee / CNB 的 main/master）、`python scripts/release_all.py <tag> --stage <dir> [--body-file <notes>]`（创建 tag / Release 并上传 4 个资产；凭据读环境变量，不入库）

@@ -18,13 +18,17 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nexus_protocol::{Event, PROTOCOL_VERSION, TaskBundle, TaskCard, bundle_fingerprint, validate};
-use nexus_runtime::{ApprovalDecision, ApprovalDecisionSink, Runtime};
+use nexus_protocol::{
+    ApprovalPolicy, Constraints, Event, PROTOCOL_VERSION, Privacy, TaskBundle, TaskCard,
+    bundle_fingerprint, validate,
+};
+use nexus_runtime::{AdaptiveOptions, ApprovalDecision, ApprovalDecisionSink, Runtime};
 use nexus_store::{
-    AlertDeliveryStats, AlertRuleInput, AlertSilenceInput, AuthPrincipal, DAY_MS, DEFAULT_MAX_DELIVERY_ATTEMPTS,
-    EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED, EVENT_RENEWED,
-    EVENT_TRIAL_STARTED, ROLE_OWNER, Store, SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL,
-    Subscription, default_price_micros, utc_day_month, valid_alert_metric, valid_status,
+    AgentMemoryInput, AlertDeliveryStats, AlertRuleInput, AlertSilenceInput, AuthPrincipal, DAY_MS,
+    DEFAULT_MAX_DELIVERY_ATTEMPTS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE,
+    EVENT_PLAN_CHANGED, EVENT_RENEWED, EVENT_TRIAL_STARTED, ROLE_MEMBER, ROLE_OWNER, Store,
+    SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL, Subscription, default_price_micros,
+    utc_day_month, valid_alert_metric, valid_status,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1000,6 +1004,12 @@ impl Server {
                 )
             }
             ("POST", "/api/tasks") => self.submit_task(stream, req, principal),
+            ("POST", "/api/adaptive") => self.api_adaptive_run(stream, req, principal),
+            ("GET", "/api/memories") => self.api_memory_search(stream, req, principal),
+            ("POST", "/api/memories") => self.api_memory_save(stream, req, principal),
+            ("GET", "/api/skills") => self.api_skills_list(stream, req),
+            ("POST", "/api/skills/enable") => self.api_skill_enable(stream, req, principal),
+            ("GET", "/api/replans") => self.api_replans(stream, req, principal),
             ("GET", "/api/usage") => {
                 if self.multi_tenant {
                     let value = match usage_summary_json_for_tenant(store, &principal.tenant_id) {
@@ -1320,6 +1330,256 @@ impl Server {
             }
         });
         write_json(stream, 202, &json!({"ok": true, "code": response_code, "status": "accepted"}))
+    }
+
+    // --- M8 自适应智能层 REST 端点 -----------------------------------------
+
+    fn api_adaptive_run(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let Some(goal) = body.get("goal").and_then(Value::as_str) else {
+            return json_error(stream, 400, "missing goal");
+        };
+        if goal.trim().is_empty() {
+            return json_error(stream, 400, "empty goal");
+        }
+        if self.multi_tenant
+            && let Some(reason) = match self.quota_exceeded(principal) {
+                Ok(v) => v,
+                Err(e) => return json_error(stream, 500, &e.to_string()),
+            }
+        {
+            return json_error(stream, 402, &reason);
+        }
+        let privacy = match body.get("privacy").and_then(Value::as_str) {
+            Some("byok") => Privacy::Byok,
+            Some("cloud") => Privacy::Cloud,
+            _ => Privacy::Local,
+        };
+        let approval_policy = match body.get("approval_policy").and_then(Value::as_str) {
+            Some("always") => ApprovalPolicy::Always,
+            Some("never") => ApprovalPolicy::Never,
+            _ => ApprovalPolicy::OnHighRisk,
+        };
+        let now = now_ms();
+        let code = format!(
+            "adaptive-{}",
+            nexus_runtime::planner::short_hash(&format!("{goal}:{now}:{}", principal.tenant_id))
+        );
+        if self.multi_tenant {
+            let claimed = match self.store.claim_task_tenant(&code, &principal.tenant_id) {
+                Ok(v) => v,
+                Err(e) => return json_error(stream, 500, &e.to_string()),
+            };
+            if !claimed {
+                return json_error(stream, 403, "task code belongs to another tenant");
+            }
+        }
+        let mut options = AdaptiveOptions {
+            base_code: Some(code.clone()),
+            max_replans: body
+                .get("max_replans")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .min(6) as u8,
+            max_review_rounds: body
+                .get("max_review_rounds")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .min(6) as u8,
+            self_consistency: body
+                .get("self_consistency")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .min(5) as u8,
+            ..Default::default()
+        };
+        if self.multi_tenant {
+            options.memory_scope = "tenant".to_owned();
+            options.tenant_id = principal.tenant_id.clone();
+        }
+        let goal = goal.to_owned();
+        let runtime = Arc::clone(&self.runtime);
+        let store = Arc::clone(&self.store);
+        let tenant_id = principal.tenant_id.clone();
+        let multi_tenant = self.multi_tenant;
+        let service = self.service;
+        std::thread::spawn(move || {
+            let outcome = runtime.run_adaptive(
+                &goal,
+                Constraints {
+                    privacy,
+                    ..Default::default()
+                },
+                approval_policy,
+                &options,
+            );
+            match &outcome {
+                Ok(outcome) => {
+                    if multi_tenant
+                        && let Some(last) = outcome.runs.last()
+                        && let Err(e) =
+                            store.record_task_usage(&tenant_id, &utc_day_month().0, &outcome.base_code, &last.result.usage)
+                    {
+                        eprintln!("[{service}] adaptive usage record failed: {e}");
+                    }
+                }
+                Err(e) => eprintln!("[{service}] adaptive run failed: {e}"),
+            }
+        });
+        write_json(stream, 202, &json!({"ok": true, "code": code, "status": "accepted", "mode": "adaptive"}))
+    }
+
+    fn api_memory_search(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let query = req.query("q").unwrap_or("");
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(10);
+        let tenant = self.multi_tenant.then_some(principal.tenant_id.as_str());
+        match self.store.search_agent_memories(query, tenant, limit) {
+            Ok(memories) => write_json(
+                stream,
+                200,
+                &json!({"count": memories.len(), "memories": memories}),
+            ),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_memory_save(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let (Some(title), Some(content)) = (
+            body.get("title").and_then(Value::as_str),
+            body.get("content").and_then(Value::as_str),
+        ) else {
+            return json_error(stream, 400, "title and content are required");
+        };
+        // 多租户模式下强制 tenant 作用域，禁止越租户写 global 记忆。
+        let (scope, tenant_id) = if self.multi_tenant {
+            ("tenant".to_owned(), principal.tenant_id.clone())
+        } else {
+            (
+                body.get("scope")
+                    .and_then(Value::as_str)
+                    .unwrap_or("global")
+                    .to_owned(),
+                String::new(),
+            )
+        };
+        let tags = body
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let input = AgentMemoryInput {
+            id: body
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("mem-{}", nexus_runtime::planner::short_hash(&format!("{title}{content}")))),
+            scope,
+            tenant_id,
+            task_code: String::new(),
+            kind: body
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("lesson")
+                .to_owned(),
+            title: title.to_owned(),
+            content: content.to_owned(),
+            tags,
+            score: body.get("score").and_then(Value::as_f64).unwrap_or(1.0),
+        };
+        match self.store.save_agent_memory(input) {
+            Ok(memory) => write_json(stream, 201, &json!({"memory": memory})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_skills_list(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+        let enabled_only = req
+            .query("enabled_only")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        match self.store.list_agent_skills(enabled_only) {
+            Ok(skills) => write_json(
+                stream,
+                200,
+                &json!({"count": skills.len(), "skills": skills}),
+            ),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_skill_enable(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if self.multi_tenant && principal.role == ROLE_MEMBER {
+            return json_error(stream, 403, "member cannot approve skills");
+        }
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let Some(name) = body.get("name").or_else(|| body.get("id")).and_then(Value::as_str) else {
+            return json_error(stream, 400, "name is required");
+        };
+        let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        match self.store.set_agent_skill_enabled(name, enabled) {
+            Ok(true) => write_json(stream, 200, &json!({"ok": true, "name": name, "enabled": enabled})),
+            Ok(false) => json_error(stream, 404, "skill not found"),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_replans(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let Some(code) = req.query("code") else {
+            return json_error(stream, 400, "code is required");
+        };
+        if self.multi_tenant && !self.visible_task(principal, code).unwrap_or(false) {
+            return json_error(stream, 403, "task belongs to another tenant");
+        }
+        match self.store.list_agent_replans(code) {
+            Ok(replans) => write_json(
+                stream,
+                200,
+                &json!({"count": replans.len(), "replans": replans}),
+            ),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
     }
 
     fn respond_approval(

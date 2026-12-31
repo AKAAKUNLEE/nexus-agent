@@ -29,6 +29,10 @@ pub struct ContextInput<'a> {
     pub dependencies: &'a [(String, Value)],
     /// 本角色是否有可见工具（决定 system 是否附工具使用说明）。
     pub has_tools: bool,
+    /// 检索到的跨任务记忆/经验/技能摘要（M8-C，注入 system）。
+    pub memory_brief: &'a str,
+    /// 自修复诊断（M8-B，注入 user）。
+    pub repair_diagnosis: Option<&'a str>,
 }
 
 /// 构建初始消息列表（不含工具轮历史），已在字符预算内。
@@ -119,7 +123,21 @@ fn format_system(input: &ContextInput, policy: &RolePolicy) -> String {
 直到能给出最终答案。完成后直接输出最终答案文本，不要再请求工具调用。",
         );
     }
+    if !input.memory_brief.is_empty() {
+        s.push_str("\n\n# 相关记忆与历史经验（仅供参考，须遵守当前权限与约束）\n");
+        s.push_str(&truncate_chars(input.memory_brief, 1200));
+    }
     s
+}
+
+/// 工具调用失败自纠错提示（M8-C）：把失败诊断回喂模型并给出具体修正建议，
+/// 避免盲目重复同一错误参数。
+pub fn tool_correction_message(tool: &str, code: &str, error: &str) -> ChatMessage {
+    ChatMessage::user(format!(
+        "# 工具调用纠错\n刚才调用 `{tool}` 失败（{code}）：{error}\n\
+         请先诊断失败原因，修正参数或改用可见的替代工具；若属权限不足，请说明限制并给出不越权的方案。\
+         不要原样重复相同的失败调用。"
+    ))
 }
 
 fn format_task(input: &ContextInput) -> String {
@@ -127,6 +145,12 @@ fn format_task(input: &ContextInput) -> String {
         "# 子任务\n- id: {}\n- 输入：{}",
         input.subtask_id, input.input
     );
+    if let Some(diag) = input.repair_diagnosis {
+        s.push_str(&format!(
+            "\n\n# 自修复诊断（务必换用修正策略）\n{}",
+            truncate_chars(diag, 800)
+        ));
+    }
     if let Some(cp) = input.checkpoint {
         s.push_str(&format!(
             "\n\n# 断点续跑（第 {} 次尝试）\n上次留下的检查点：{}",

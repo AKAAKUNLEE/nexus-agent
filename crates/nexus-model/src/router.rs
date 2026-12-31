@@ -29,6 +29,8 @@ use crate::types::{ChatRequest, ChatResponse};
 pub const AUDIT_MODEL_CALL: &str = "model_call";
 /// 审计 kind：层级降级。
 pub const AUDIT_MODEL_FALLBACK: &str = "model_fallback";
+/// 审计 kind：自一致性多候选择优。
+pub const AUDIT_SELF_CONSISTENCY: &str = "self_consistency";
 
 /// 路由结果。
 #[derive(Debug, Clone)]
@@ -213,6 +215,75 @@ impl Router {
         Err(exhausted_error(chain.len(), tier, &name, &err))
     }
 
+    /// 当前隐私链是否存在可用 provider（供规划器决定是否尝试 LLM 规划）。
+    pub fn has_provider_for(&self, privacy: Privacy) -> bool {
+        !self.build_chain(privacy, None).is_empty()
+    }
+
+    /// 自一致性多候选择优（M8-C）：在同一隐私链内采样 `candidates` 次，
+    /// 按「相同答复多数票 + 完整性得分」择优；usage/cost 汇总计入预算。
+    ///
+    /// 仅用于无工具调用的终答轮（含工具调用时应走正常 agent 循环），
+    /// 且绝不改变隐私链（每次候选仍经 [`Self::chat`] 逐级降级）。
+    pub fn chat_consistent(
+        &self,
+        req: &ChatRequest,
+        candidates: usize,
+    ) -> Result<ChatResult> {
+        let n = candidates.clamp(1, 5);
+        if n == 1 {
+            return self.chat(req, None);
+        }
+        let mut results = Vec::with_capacity(n);
+        for _ in 0..n {
+            results.push(self.chat(req, None)?);
+        }
+
+        let mut votes: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for r in &results {
+            let key = normalize_answer(&r.response.content);
+            *votes.entry(key).or_insert(0) += 1;
+        }
+        let best_idx = results
+            .iter()
+            .enumerate()
+            .max_by(|(i, a), (j, b)| {
+                let ka = normalize_answer(&a.response.content);
+                let kb = normalize_answer(&b.response.content);
+                let sa = answer_quality(&a.response.content)
+                    + 3.0 * (*votes.get(&ka).unwrap_or(&1) as f64);
+                let sb = answer_quality(&b.response.content)
+                    + 3.0 * (*votes.get(&kb).unwrap_or(&1) as f64);
+                sa.total_cmp(&sb)
+                    .then_with(|| j.cmp(i)) // 平分取较晚（更充分）的候选
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let mut chosen = results.remove(best_idx);
+        for r in results {
+            chosen.usage.tokens_in = chosen.usage.tokens_in.saturating_add(r.usage.tokens_in);
+            chosen.usage.tokens_out = chosen.usage.tokens_out.saturating_add(r.usage.tokens_out);
+            chosen.usage.cost_micros = chosen.usage.cost_micros.saturating_add(r.usage.cost_micros);
+            chosen.usage.elapsed_ms = chosen.usage.elapsed_ms.saturating_add(r.usage.elapsed_ms);
+            chosen.cost_micros = chosen.cost_micros.saturating_add(r.cost_micros);
+            chosen.latency_ms = chosen.latency_ms.saturating_add(r.latency_ms);
+        }
+        self.audit(
+            AUDIT_SELF_CONSISTENCY,
+            json!({
+                "privacy": format!("{:?}", req.privacy),
+                "candidates": n,
+                "chosen": best_idx,
+                "distinct_answers": votes.len(),
+                "tokens_in": chosen.usage.tokens_in,
+                "tokens_out": chosen.usage.tokens_out,
+                "cost_micros": chosen.cost_micros,
+            }),
+        );
+        Ok(chosen)
+    }
+
     /// 按 privacy 构建 provider 链；`force_tier` 存在时将其提到链首。
     /// 强制层不在 privacy 链内（如 Local 硬约束下 force Byok）→ 空链。
     fn build_chain(
@@ -305,6 +376,31 @@ impl Router {
         });
         self.audit(AUDIT_MODEL_FALLBACK, payload);
     }
+}
+
+fn normalize_answer(content: &str) -> String {
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// 完整性启发式：空答/占位符/错误文本降权，适度详尽与明确结论加分。
+fn answer_quality(content: &str) -> f64 {
+    let trimmed = content.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("[未支持的消息类型]")
+        || trimmed.to_lowercase().starts_with("error:")
+    {
+        return -10.0;
+    }
+    let chars = trimmed.chars().count();
+    let completeness = (chars as f64 / 200.0).min(2.0);
+    let has_verdict = f64::from(
+        trimmed.starts_with("REVIEW:PASS") || trimmed.starts_with("REVIEW:REJECT"),
+    );
+    completeness + has_verdict
 }
 
 /// 请求解析后的模型名：请求显式指定优先，否则 provider 默认。

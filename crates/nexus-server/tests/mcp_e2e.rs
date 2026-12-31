@@ -124,7 +124,7 @@ fn mcp_stdio_end_to_end() {
     kernel.send(&request(2, "tools/list", json!({})));
     let resp = kernel.recv();
     assert_eq!(resp["id"], 2);
-    assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 11);
+    assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 17);
 
     // 任务执行：异步派发 → 完成后按 id 回 RESULT-BLOCK 载荷。
     kernel.send(&request(
@@ -325,4 +325,69 @@ fn mcp_restart_recovers_pending_approvals() {
     assert_eq!(recovered[0].payload["code"], json!(code));
     assert_eq!(recovered[0].actor.as_deref(), Some(RECOVERY_ACTOR));
     assert_eq!(server.request_count(), 0, "恢复不得调用模型");
+}
+
+/// M8：MCP 自适应执行与记忆/技能工具面全链路。
+#[test]
+fn m8_mcp_adaptive_and_memory_tools() {
+    let model = MockServer::start(scripted(vec![MockResponse::json(
+        200,
+        chat_body("REVIEW:PASS 验收通过", 5, 3),
+    )]));
+    let ws = TempWorkspace::new("m8-mcp");
+    let config = write_config(&ws.root, &model.url);
+    let db = ws.root.join("Data").join("nexus.db");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+    let mut kernel = Kernel::spawn("mcp", &config, &db, &ws.root);
+    kernel.send(&request(1, "initialize", json!({})));
+    assert_eq!(kernel.recv()["id"], 1);
+    kernel.send(&request(2, "tools/call", json!({
+        "name": "memory_save",
+        "arguments": {
+            "title": "MCP 记忆",
+            "content": "核对配置后再部署",
+            "tags": ["deploy", "config"]
+        }
+    })));
+    let resp = kernel.recv();
+    assert_eq!(resp["id"], 2);
+    assert_eq!(resp["result"]["isError"], false);
+    assert!(resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MCP 记忆"));
+
+    kernel.send(&request(3, "tools/call", json!({
+        "name": "memory_search",
+        "arguments": {"query": "部署", "limit": 5}
+    })));
+    let resp = kernel.recv();
+    assert_eq!(resp["id"], 3);
+    assert!(resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("核对配置后再部署"));
+
+    kernel.send(&request(4, "tools/call", json!({
+        "name": "adaptive_run",
+        "arguments": {"goal": "检查部署配置", "approval_policy": "never"}
+    })));
+    let resp = kernel.recv();
+    assert_eq!(resp["id"], 4);
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("\"status\":\"done\""), "adaptive response: {text}");
+    assert!(text.contains("adaptive-"), "adaptive response: {text}");
+
+    kernel.send(&request(5, "tools/call", json!({
+        "name": "skills_list",
+        "arguments": {}
+    })));
+    let resp = kernel.recv();
+    assert_eq!(resp["id"], 5);
+    assert!(resp["result"]["content"][0]["text"].as_str().is_some());
+
+    kernel.send(&request(6, "shutdown", json!({})));
+    assert_eq!(kernel.recv()["result"]["ok"], true);
+    assert!(kernel.finish().success());
 }

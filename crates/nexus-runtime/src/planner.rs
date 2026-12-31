@@ -1,0 +1,571 @@
+//! 自适应规划器与自修复诊断（M8-B）。
+//!
+//! 设计边界（面向「更聪明」但不放松安全）：
+//! - 从自然语言目标生成 `TASK-CARD/v1`：优先由当前隐私链内的模型输出 DAG JSON，
+//!   解析/校验失败则退回确定性启发式分解，保证离线可用且绝不越隐私链；
+//! - 失败/评审不通过时，从子任务账本提取错误诊断并喂回重规划；
+//! - 所有重规划生成的 DAG 仍走原本的计划审批、角色权限位与工具审批门禁；
+//! - 检索本地记忆/经验/技能并注入子任务输入，不因记忆复用引入出网。
+
+use std::sync::Arc;
+
+use nexus_model::{ChatMessage, ChatRequest, Router};
+use nexus_protocol::{
+    ApprovalPolicy, Constraints, PROTOCOL_VERSION, Privacy, Role, SubTask, TaskCard, validate,
+};
+use nexus_store::{
+    AgentExperience, AgentMemory, AgentSkill, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, Store,
+};
+use serde_json::Value;
+
+/// 自适应执行策略（有界自修复，避免无限重规划烧预算）。
+#[derive(Debug, Clone)]
+pub struct AdaptiveOptions {
+    /// 允许的最大重规划轮次（总轮次 = 1 + max_replans）。
+    pub max_replans: u8,
+    /// 评审不通过允许的最大返工轮次。
+    pub max_review_rounds: u8,
+    /// 是否允许模型在隐私链内生成 DAG（false = 强制确定性启发式规划）。
+    pub allow_llm_plan: bool,
+    /// 检索并注入记忆/经验/技能。
+    pub inject_memory: bool,
+    /// 自一致性候选数（1 = 关闭；>1 时最终答复由多候选择优）。
+    pub self_consistency: u8,
+    /// 工具调用失败时是否回喂诊断提示让模型自纠错。
+    pub tool_self_correct: bool,
+    /// 成功后是否从轨迹沉淀候选技能（始终待审批，不自动启用）。
+    pub distill_skills: bool,
+    /// 自动写入记忆的作用域：`global` / `tenant` / `task`。
+    pub memory_scope: String,
+    /// 可选的基础任务码（服务侧需预先登记租户归属时传入）。
+    pub base_code: Option<String>,
+    /// 租户隔离标识（多租户服务传入当前租户 id）。
+    pub tenant_id: String,
+}
+
+impl Default for AdaptiveOptions {
+    fn default() -> Self {
+        Self {
+            max_replans: 2,
+            max_review_rounds: 2,
+            allow_llm_plan: true,
+            inject_memory: true,
+            self_consistency: 1,
+            tool_self_correct: true,
+            distill_skills: true,
+            memory_scope: "global".to_owned(),
+            base_code: None,
+            tenant_id: String::new(),
+        }
+    }
+}
+
+/// 自修复触发诊断。
+#[derive(Debug, Clone, Default)]
+pub struct RepairDiagnosis {
+    pub trigger: String,
+    pub round: i64,
+    pub reason: String,
+    pub failed_subtasks: Vec<String>,
+}
+
+/// 规划时检索到的上下文提示。
+#[derive(Debug, Clone, Default)]
+pub struct PlanHints {
+    pub memories: Vec<AgentMemory>,
+    pub experiences: Vec<AgentExperience>,
+    pub skills: Vec<AgentSkill>,
+}
+
+impl PlanHints {
+    /// 拼成供子任务输入引用的紧凑文本（有字符上限，防止撑爆上下文）。
+    pub fn brief(&self, max_chars: usize) -> String {
+        let mut out = String::new();
+        for m in &self.memories {
+            push_line(&mut out, max_chars, &format!("- 记忆[{}]：{}：{}", m.title, m.content, m.kind));
+        }
+        for e in self.experiences.iter().rev().take(3) {
+            push_line(&mut out, max_chars, &format!("- 经验[{}]：{}", e.outcome, e.lesson));
+        }
+        for s in &self.skills {
+            push_line(&mut out, max_chars, &format!("- 技能[{}]：{}", s.name, s.description));
+        }
+        out
+    }
+}
+
+fn push_line(out: &mut String, max_chars: usize, line: &str) {
+    if out.len() + line.len() > max_chars {
+        return;
+    }
+    out.push_str(line);
+    out.push('\n');
+}
+
+pub struct DynamicPlanner {
+    store: Option<Arc<Store>>,
+    router: Option<Arc<Router>>,
+}
+
+impl DynamicPlanner {
+    pub fn new(store: Option<Arc<Store>>, router: Option<Arc<Router>>) -> Self {
+        Self { store, router }
+    }
+
+    /// 检索与当前目标相关的记忆/经验/技能，并累计记忆命中次数。
+    pub fn hints(&self, goal: &str, options: &AdaptiveOptions) -> PlanHints {
+        let Some(store) = &self.store else {
+            return PlanHints::default();
+        };
+        if !options.inject_memory {
+            return PlanHints::default();
+        }
+        let tenant = (!options.tenant_id.is_empty()).then_some(options.tenant_id.as_str());
+        let memories = store
+            .search_agent_memories(goal, tenant, 4)
+            .unwrap_or_default();
+        for m in &memories {
+            let _ = store.record_agent_memory_hit(&m.id);
+        }
+        let experiences = store
+            .search_agent_experiences(goal, None, 4)
+            .unwrap_or_default();
+        let skills = store.match_agent_skills(goal, 4).unwrap_or_default();
+        PlanHints {
+            memories,
+            experiences,
+            skills,
+        }
+    }
+
+    /// 生成一轮任务卡。`diagnosis=None` 为初始规划，否则为针对性自修复计划。
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan(
+        &self,
+        goal: &str,
+        code: &str,
+        constraints: Constraints,
+        approval_policy: ApprovalPolicy,
+        diagnosis: Option<&RepairDiagnosis>,
+        hints: &PlanHints,
+        allow_llm: bool,
+    ) -> TaskCard {
+        let dag = if let Some(diag) = diagnosis {
+            repair_dag(goal, diag, hints)
+        } else if allow_llm
+            && let Some(dag) = self.llm_plan(goal, code, constraints.privacy, hints)
+        {
+            dag
+        } else {
+            fresh_dag(goal, hints)
+        };
+        let context_refs = hints
+            .memories
+            .iter()
+            .map(|m| format!("memory:{}", m.id))
+            .chain(hints.skills.iter().map(|s| format!("skill:{}", s.name)))
+            .collect();
+        TaskCard {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            code: code.to_owned(),
+            goal: goal.to_owned(),
+            dag,
+            constraints,
+            approval_policy,
+            context_refs,
+        }
+    }
+
+    /// 用当前隐私链内的模型生成 DAG；失败/非法则退回启发式（返回 None）。
+    fn llm_plan(
+        &self,
+        goal: &str,
+        code: &str,
+        privacy: Privacy,
+        hints: &PlanHints,
+    ) -> Option<Vec<SubTask>> {
+        let router = self.router.as_ref()?;
+        if !router.has_provider_for(privacy) {
+            return None;
+        }
+        let system = format!(
+            "你是 NexusAgent 的规划器。把用户目标拆为 1~6 个子任务 DAG，仅输出 JSON，不要解释。\n\
+             格式：{{\"dag\":[{{\"id\":\"snake_id\",\"role\":\"researcher|executor|reviewer\",\"depends_on\":[],\"input\":\"具体指令\"}}]}}\n\
+             角色权限：researcher(读/联网)、executor(读/写/执行)、reviewer(只读验收)。\n\
+             最后一个子任务必须是 reviewer，且评审结论须以 REVIEW:PASS 或 REVIEW:REJECT 开头。\n\
+             依赖只能引用已定义的 id，禁止环。隐私级别：{privacy:?}。"
+        );
+        let mut user = format!("目标：{goal}");
+        let brief = hints.brief(600);
+        if !brief.is_empty() {
+            user.push_str("\n\n可用记忆与技能：\n");
+            user.push_str(&brief);
+        }
+        let req = ChatRequest::new(
+            privacy,
+            vec![ChatMessage::system(system), ChatMessage::user(user)],
+        );
+        let result = router.chat(&req, None).ok()?;
+        let raw = extract_json_object(&result.response.content)?;
+        let parsed: Value = serde_json::from_str(&raw).ok()?;
+        let items = parsed.get("dag")?.as_array()?;
+        if items.is_empty() || items.len() > 6 {
+            return None;
+        }
+        let mut dag = Vec::with_capacity(items.len());
+        for item in items {
+            let role = match item.get("role").and_then(Value::as_str)? {
+                "researcher" => Role::Researcher,
+                "executor" => Role::Executor,
+                "reviewer" => Role::Reviewer,
+                "planner" => Role::Planner,
+                _ => return None,
+            };
+            dag.push(SubTask {
+                id: item.get("id")?.as_str()?.to_owned(),
+                role,
+                depends_on: item
+                    .get("depends_on")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                input: item
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .unwrap_or(goal)
+                    .to_owned(),
+                budget: Default::default(),
+            });
+        }
+        if dag.last().is_none_or(|st| st.role != Role::Reviewer) {
+            dag.push(SubTask {
+                id: "review".to_owned(),
+                role: Role::Reviewer,
+                depends_on: dag.last().map(|st| st.id.clone()).into_iter().collect(),
+                input: format!("验收目标是否达成：{goal}。通过输出 REVIEW:PASS，否则输出 REVIEW:REJECT 及原因。"),
+                budget: Default::default(),
+            });
+        }
+        let card = TaskCard {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            code: code.to_owned(),
+            goal: goal.to_owned(),
+            dag,
+            constraints: Constraints {
+                privacy,
+                ..Default::default()
+            },
+            approval_policy: ApprovalPolicy::OnHighRisk,
+            context_refs: Vec::new(),
+        };
+        validate(&card).ok()?;
+        Some(card.dag)
+    }
+}
+
+/// 确定性启发式规划：离线/模型不可用时仍能生成合理 DAG。
+fn fresh_dag(goal: &str, hints: &PlanHints) -> Vec<SubTask> {
+    let brief = hints.brief(900);
+    let hint_block = if brief.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n# 记忆与经验参考\n{brief}")
+    };
+    let skill_block = if hints.skills.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n# 已启用技能（沿用前先核对权限）\n{}",
+            hints
+                .skills
+                .iter()
+                .map(|s| format!("- {}: {}", s.name, s.description))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    let read_only = is_read_only(goal);
+    let review_input = format!(
+        "复核交付是否满足目标：{goal}\n若已达成，第一行输出 REVIEW:PASS 并简述证据；\
+         若未达成，第一行输出 REVIEW:REJECT 并列出具体返工要求。{hint_block}"
+    );
+    if read_only {
+        vec![
+            SubTask {
+                id: "research".to_owned(),
+                role: Role::Researcher,
+                depends_on: vec![],
+                input: format!("收集信息并分析目标：{goal}{hint_block}{skill_block}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "review".to_owned(),
+                role: Role::Reviewer,
+                depends_on: vec!["research".to_owned()],
+                input: review_input,
+                budget: Default::default(),
+            },
+        ]
+    } else {
+        vec![
+            SubTask {
+                id: "research".to_owned(),
+                role: Role::Researcher,
+                depends_on: vec![],
+                input: format!("收集执行所需上下文与约束：{goal}{hint_block}{skill_block}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "deliver".to_owned(),
+                role: Role::Executor,
+                depends_on: vec!["research".to_owned()],
+                input: format!("执行并交付目标：{goal}{hint_block}{skill_block}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "review".to_owned(),
+                role: Role::Reviewer,
+                depends_on: vec!["deliver".to_owned()],
+                input: review_input,
+                budget: Default::default(),
+            },
+        ]
+    }
+}
+
+/// 自修复 DAG：按失败/评审原因生成有针对性的返工步骤。
+fn repair_dag(goal: &str, diag: &RepairDiagnosis, hints: &PlanHints) -> Vec<SubTask> {
+    let brief = hints.brief(700);
+    let hint_block = if brief.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n# 相关记忆与经验\n{brief}")
+    };
+    let failed = if diag.failed_subtasks.is_empty() {
+        String::new()
+    } else {
+        format!("\n失败子任务：{}", diag.failed_subtasks.join(", "))
+    };
+    let context = format!(
+        "目标：{goal}\n第 {} 轮自修复（{}）：{}\n诊断依据：{}{}{}",
+        diag.round, diag.trigger, diag.reason, failed, hint_block,
+        if diag.trigger == "review" {
+            "\n注意：上一轮评审未通过，必须针对评审意见修正后再次交付。"
+        } else {
+            "\n注意：上一轮执行失败，必须换用修正后的策略，不要重复相同错误。"
+        }
+    );
+    if diag.trigger == "review" {
+        vec![
+            SubTask {
+                id: "rework".to_owned(),
+                role: Role::Executor,
+                depends_on: vec![],
+                input: format!("按评审意见返工并给出修正后的完整交付。\n{context}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "re_review".to_owned(),
+                role: Role::Reviewer,
+                depends_on: vec!["rework".to_owned()],
+                input: format!(
+                    "复核返工结果：{goal}\n通过第一行输出 REVIEW:PASS，否则 REVIEW:REJECT 并说明剩余问题。{hint_block}"
+                ),
+                budget: Default::default(),
+            },
+        ]
+    } else {
+        vec![
+            SubTask {
+                id: "diagnose".to_owned(),
+                role: Role::Researcher,
+                depends_on: vec![],
+                input: format!("分析失败根因并给出可执行的修正方案。\n{context}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "retry_deliver".to_owned(),
+                role: Role::Executor,
+                depends_on: vec!["diagnose".to_owned()],
+                input: format!("按诊断方案重新执行并交付目标（改变方法而非盲目重试）。\n{context}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "re_review".to_owned(),
+                role: Role::Reviewer,
+                depends_on: vec!["retry_deliver".to_owned()],
+                input: format!(
+                    "复核修正后的交付：{goal}\n通过第一行输出 REVIEW:PASS，否则 REVIEW:REJECT 并说明剩余问题。{hint_block}"
+                ),
+                budget: Default::default(),
+            },
+        ]
+    }
+}
+
+fn is_read_only(goal: &str) -> bool {
+    let g = goal.to_lowercase();
+    const MARKERS: [&str; 12] = [
+        "检查", "分析", "调研", "总结", "查询", "审阅", "报告", "诊断",
+        "inspect", "analyze", "research", "summarize",
+    ];
+    MARKERS.iter().any(|m| g.contains(m))
+}
+
+/// 从模型输出中截取首个完整 JSON 对象（容忍 ```json 围栏与前后说明）。
+fn extract_json_object(text: &str) -> Option<String> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    Some(text[start..=end].to_owned())
+}
+
+/// 从子任务账本提取失败诊断。
+pub fn failure_diagnosis(store: &Store, code: &str) -> Vec<String> {
+    let rows = store.list_subtasks(code).unwrap_or_default();
+    rows.into_iter()
+        .filter(|r| r.status == "failed")
+        .map(|r| {
+            let detail = r
+                .result
+                .as_ref()
+                .and_then(|v| v.get("error").or_else(|| v.get("summary")))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown failure");
+            format!("{}: {}", r.subtask_id, detail)
+        })
+        .collect()
+}
+
+/// 评审结论识别：仅当 reviewer 明确拒绝时返回原因（触发返工）。
+pub fn review_rejected(store: &Store, code: &str) -> Option<String> {
+    let rows = store.list_subtasks(code).unwrap_or_default();
+    let reviewer = rows
+        .iter()
+        .find(|r| r.role == "reviewer" && r.status == "done")?;
+    let summary = reviewer
+        .result
+        .as_ref()?
+        .get("summary")
+        .and_then(Value::as_str)?;
+    if summary.contains("REVIEW:REJECT") || summary.contains("评审不通过") || summary.contains("需要返工")
+    {
+        Some(summary.to_owned())
+    } else {
+        None
+    }
+}
+
+/// 从成功轨迹提炼候选经验与记忆（不自动启用技能）。
+pub fn record_success_learning(
+    store: &Store,
+    goal: &str,
+    code: &str,
+    options: &AdaptiveOptions,
+    used_tools: &[String],
+) -> Vec<AgentSkill> {
+    let _ = store.save_agent_experience(nexus_store::AgentExperienceInput {
+        id: format!("exp-{code}"),
+        task_code: code.to_owned(),
+        goal: goal.to_owned(),
+        role: "adaptive".to_owned(),
+        outcome: OUTCOME_SUCCESS.to_owned(),
+        diagnostic: String::new(),
+        lesson: format!("成功完成目标「{goal}」，使用了工具：{}", used_tools.join(", ")),
+        tags: keyword_tags(goal),
+    });
+    let scope = normalize_memory_scope(&options.memory_scope);
+    let _ = store.save_agent_memory(nexus_store::AgentMemoryInput {
+        id: format!("mem-{code}"),
+        scope: scope.clone(),
+        tenant_id: if scope == "tenant" {
+            options.tenant_id.clone()
+        } else {
+            String::new()
+        },
+        task_code: if scope == "task" {
+            code.to_owned()
+        } else {
+            String::new()
+        },
+        kind: nexus_store::MEMORY_KIND_LESSON.to_owned(),
+        title: truncate(goal, 60),
+        content: format!("目标「{goal}」已完成；有效工具链：{}", used_tools.join(" → ")),
+        tags: keyword_tags(goal),
+        score: 1.0,
+    });
+    if !options.distill_skills || used_tools.is_empty() {
+        return Vec::new();
+    }
+    let skill_id = format!("skill-{code}");
+    let skill = match store.save_agent_skill(nexus_store::AgentSkillInput {
+        id: skill_id,
+        name: format!("auto-{}", short_hash(goal)),
+        description: truncate(&format!("完成目标：{goal}"), 160),
+        trigger_tags: keyword_tags(goal),
+        steps: used_tools.to_vec(),
+        required_perms: "read".to_owned(),
+        risk: "low".to_owned(),
+        approval_required: true,
+        source_task_code: code.to_owned(),
+        // 永不自动启用：技能复用前须经显式审批与权限核对。
+        enabled: false,
+    }) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    vec![skill]
+}
+
+fn normalize_memory_scope(scope: &str) -> String {
+    match scope {
+        "tenant" | MEMORY_SCOPE_TASK => scope.to_owned(),
+        _ => "global".to_owned(),
+    }
+}
+
+pub(crate) fn keyword_tags(text: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for chunk in text.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        if chunk.is_empty() {
+            continue;
+        }
+        let lower = chunk.to_lowercase();
+        if lower.chars().count() >= 2 && !tags.contains(&lower) {
+            tags.push(lower.clone());
+        }
+        // 中文长词附 2-gram，提高后续关键词检索命中率。
+        let chars: Vec<char> = lower.chars().collect();
+        if chars.len() > 3 && lower.chars().all(|c| !c.is_ascii()) {
+            for w in chars.windows(2) {
+                let tag: String = w.iter().collect();
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+        }
+    }
+    tags.truncate(10);
+    tags
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+pub fn short_hash(text: &str) -> String {
+    // FNV-1a 64bit：仅供生成可读短码，无安全用途。
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")[..10].to_owned()
+}

@@ -6,6 +6,7 @@
 //! - 任务卡/子任务直接复用 `nexus-protocol` 类型，serde_json 落库。
 
 mod admin_audit_repo;
+mod agent_memory_repo;
 mod alert_ops_repo;
 mod alert_repo;
 mod approval_repo;
@@ -22,6 +23,12 @@ mod task_repo;
 mod tenant_repo;
 
 pub use admin_audit_repo::AdminAuditEntry;
+pub use agent_memory_repo::{
+    AgentExperience, AgentExperienceInput, AgentMemory, AgentMemoryInput, AgentReplan, AgentSkill,
+    AgentSkillInput, MEMORY_KIND_FACT, MEMORY_KIND_LESSON, MEMORY_KIND_PREFERENCE,
+    MEMORY_KIND_TOOL_HINT, MEMORY_SCOPE_GLOBAL, MEMORY_SCOPE_TASK, MEMORY_SCOPE_TENANT,
+    OUTCOME_FAILURE, OUTCOME_SUCCESS,
+};
 pub use alert_ops_repo::{
     AlertDelivery, AlertDeliveryStats, AlertSilence, AlertSilenceInput,
     DEFAULT_MAX_DELIVERY_ATTEMPTS,
