@@ -35,6 +35,8 @@ use crate::mcp::{audit_json, subtask_json, usage_summary_json, usage_summary_jso
 const SETTLE_INTERVAL_MS: i64 = 60_000;
 /// 单租户默认每分钟请求上限（令牌桶；0 表示不限流）。
 const DEFAULT_RATE_LIMIT_PER_MIN: i64 = 600;
+/// 新签发令牌默认有效期天数（0 表示永不过期）。
+const DEFAULT_TOKEN_TTL_DAYS: i64 = 90;
 
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -48,6 +50,8 @@ pub struct ServeOptions {
     pub multi_tenant: bool,
     /// 单租户每分钟请求上限（0 表示不限流）。
     pub rate_limit_per_min: i64,
+    /// 新签发令牌有效期天数（0 表示永不过期）。
+    pub token_ttl_days: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +69,7 @@ struct Server {
     service: &'static str,
     multi_tenant: bool,
     rate_limit_per_min: i64,
+    token_ttl_days: i64,
     started_ms: i64,
     last_settle_ms: Arc<AtomicI64>,
     settled_total: AtomicI64,
@@ -110,6 +115,15 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// 天数转毫秒 TTL；`days <= 0` 表示永不过期。
+fn token_ttl_ms(days: i64) -> Option<i64> {
+    if days > 0 {
+        Some(days.saturating_mul(DAY_MS))
+    } else {
+        None
+    }
 }
 
 /// 启动 HTTP 服务并阻塞直到进程退出。返回实际监听端口（port=0 时由系统分配）。
@@ -166,7 +180,7 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
             .create_user(&tenant.id, "admin", ROLE_OWNER)
             .map_err(|e| e.to_string())?;
         let (_, bootstrap) = store
-            .issue_token(&owner.id, "bootstrap")
+            .issue_token_with_ttl(&owner.id, "bootstrap", token_ttl_ms(options.token_ttl_days))
             .map_err(|e| e.to_string())?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -225,6 +239,7 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
         service: options.service,
         multi_tenant: options.multi_tenant,
         rate_limit_per_min: options.rate_limit_per_min,
+        token_ttl_days: options.token_ttl_days,
         started_ms: boot_ms,
         last_settle_ms: Arc::clone(&last_settle_ms),
         settled_total: AtomicI64::new(boot_settled),
@@ -265,7 +280,7 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
 /// 用法：
 ///   nexus-server serve [--host 127.0.0.1] [--port 17625] [--token T]
 ///                     [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]
-///                     [--rate-limit-per-min N]
+///                     [--rate-limit-per-min N] [--token-ttl-days N]
 ///   nexus-server cloud [--host 0.0.0.0] [--port 17626] [--multi-tenant] ...
 ///                     （非环回强制 Bearer token；--multi-tenant 启用用户级令牌与租户隔离）
 pub fn dispatch(args: &[String], service: &'static str) -> i32 {
@@ -280,6 +295,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
     let mut web_dir = None;
     let mut multi_tenant = false;
     let mut rate_limit_per_min = DEFAULT_RATE_LIMIT_PER_MIN;
+    let mut token_ttl_days = DEFAULT_TOKEN_TTL_DAYS;
     let mut engine = EngineOptions::portable_defaults();
     let mut index = 0;
     while index < args.len() {
@@ -317,6 +333,13 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
                     return 2;
                 }
             },
+            "token-ttl-days" => match value.parse::<i64>() {
+                Ok(n) if n >= 0 => token_ttl_days = n,
+                _ => {
+                    eprintln!("invalid --token-ttl-days {value}");
+                    return 2;
+                }
+            },
             "db" => engine.db_path = PathBuf::from(value),
             "config" => engine.config_path = Some(PathBuf::from(value)),
             "workspace" => engine.workspace_root = PathBuf::from(value),
@@ -337,6 +360,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
         service,
         multi_tenant,
         rate_limit_per_min,
+        token_ttl_days,
     }) {
         Ok(_) => 0,
         Err(e) => {
@@ -349,8 +373,12 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
 fn usage(service: &str) {
     eprintln!(
         "usage: nexus-server {service} [--host HOST] [--port PORT] [--token TOKEN] [--multi-tenant]\n  \
-         [--rate-limit-per-min N] [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]"
+         [--rate-limit-per-min N] [--token-ttl-days N] [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]"
     );
+}
+
+fn token_ttl_ms_from_days(days: Option<i64>, default_days: i64) -> Option<i64> {
+    token_ttl_ms(days.unwrap_or(default_days))
 }
 
 fn random_token() -> String {
@@ -917,7 +945,7 @@ impl Server {
                 Ok(rows) => write_json(stream, 200, &json!({"tenants": rows})),
                 Err(e) => json_error(stream, 500, &e.to_string()),
             },
-            ("POST", "/api/admin/tenants") => self.admin_create_tenant(stream, req),
+            ("POST", "/api/admin/tenants") => self.admin_create_tenant(stream, req, principal),
             ("GET", "/api/admin/users") => {
                 let tenant_id = req.query("tenant_id").unwrap_or(&principal.tenant_id);
                 if tenant_id != principal.tenant_id {
@@ -940,6 +968,7 @@ impl Server {
                 }
             }
             ("POST", "/api/admin/tokens") => self.admin_issue_token(stream, req, principal),
+            ("POST", "/api/admin/tokens/rotate") => self.admin_rotate_token(stream, req, principal),
             ("POST", "/api/admin/tokens/revoke") => self.admin_revoke_token(stream, req, principal),
             ("GET", "/api/admin/usage") => {
                 let tenant_id = req.query("tenant_id").unwrap_or(&principal.tenant_id);
@@ -996,6 +1025,14 @@ impl Server {
                     Ok(report) => {
                         self.last_settle_ms.store(now, Ordering::Relaxed);
                         self.settled_total.fetch_add(report.settled, Ordering::Relaxed);
+                        self.audit(
+                            principal,
+                            &principal.tenant_id,
+                            "subscriptions.settle",
+                            "subscription",
+                            "",
+                            json!({"settled": report.settled, "events": report.events}),
+                        );
                         write_json(
                             stream,
                             200,
@@ -1007,6 +1044,25 @@ impl Server {
                     Err(e) => json_error(stream, 500, &e.to_string()),
                 }
             }
+            ("GET", "/api/admin/audit") => match self.admin_scope_tenant(req, principal) {
+                Ok(tenant_id) => {
+                    let limit = req
+                        .query("limit")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(100)
+                        .clamp(1, 500);
+                    let before_seq = req.query("before_seq").and_then(|v| v.parse::<i64>().ok());
+                    match store.query_admin_audit(tenant_id, req.query("action"), before_seq, limit) {
+                        Ok(rows) => write_json(
+                            stream,
+                            200,
+                            &json!({"scope_tenant": tenant_id, "count": rows.len(), "entries": rows}),
+                        ),
+                        Err(e) => json_error(stream, 500, &e.to_string()),
+                    }
+                }
+                Err(msg) => json_error(stream, 403, msg),
+            },
             ("GET", "/api/admin/events") => match self.admin_scope_tenant(req, principal) {
                 Ok(tenant_id) => {
                     let limit = req
@@ -1145,7 +1201,12 @@ impl Server {
     }
 
     /// 创建租户并同时建立 owner 与一次性引导令牌。
-    fn admin_create_tenant(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+    fn admin_create_tenant(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
         let body: Value = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
             Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
@@ -1169,7 +1230,11 @@ impl Server {
             Ok(u) => u,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
-        let (_, raw) = match store.issue_token(&owner.id, "bootstrap") {
+        let (_, raw) = match store.issue_token_with_ttl(
+            &owner.id,
+            "bootstrap",
+            token_ttl_ms(self.token_ttl_days),
+        ) {
             Ok(v) => v,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
@@ -1188,6 +1253,14 @@ impl Server {
             return json_error(stream, 500, &e.to_string());
         }
         sub.updated_ms = now;
+        self.audit(
+            principal,
+            &tenant.id,
+            "tenant.create",
+            "tenant",
+            &tenant.id,
+            json!({"name": tenant.name, "plan": plan, "owner": owner.username}),
+        );
         write_json(
             stream,
             201,
@@ -1217,7 +1290,17 @@ impl Server {
         };
         let role = body.get("role").and_then(Value::as_str).unwrap_or("member");
         match self.store.create_user(tenant_id, username, role) {
-            Ok(user) => write_json(stream, 201, &json!({"user": user})),
+            Ok(user) => {
+                self.audit(
+                    principal,
+                    tenant_id,
+                    "user.create",
+                    "user",
+                    &user.id,
+                    json!({"username": user.username, "role": user.role}),
+                );
+                write_json(stream, 201, &json!({"user": user}))
+            }
             Err(e) => json_error(stream, 400, &e.to_string()),
         }
     }
@@ -1236,17 +1319,76 @@ impl Server {
             return json_error(stream, 400, "missing user_id");
         };
         let label = body.get("label").and_then(Value::as_str).unwrap_or("");
+        let Some(ttl_days) = Self::parse_ttl_days(&body) else {
+            return json_error(stream, 400, "ttl_days must be a non-negative integer");
+        };
         let users = self.store.list_users(Some(&principal.tenant_id)).unwrap_or_default();
         if !users.iter().any(|u| u.id == user_id) {
             return json_error(stream, 403, "user not in tenant");
         }
-        match self.store.issue_token(user_id, label) {
-            Ok((row, raw)) => write_json(
-                stream,
-                201,
-                &json!({"token": row, "raw_token": raw}),
-            ),
+        let ttl_ms = token_ttl_ms_from_days(ttl_days, self.token_ttl_days);
+        match self.store.issue_token_with_ttl(user_id, label, ttl_ms) {
+            Ok((row, raw)) => {
+                self.audit(
+                    principal,
+                    &principal.tenant_id,
+                    "token.issue",
+                    "token",
+                    &row.id,
+                    json!({"user_id": user_id, "label": label, "expires_ms": row.expires_ms}),
+                );
+                write_json(stream, 201, &json!({"token": row, "raw_token": raw}))
+            }
             Err(e) => json_error(stream, 400, &e.to_string()),
+        }
+    }
+
+    /// M4-A：原子轮换令牌——旧令牌立即失效，明文新令牌仅返回一次。
+    fn admin_rotate_token(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let Some(id) = body.get("id").and_then(Value::as_str) else {
+            return json_error(stream, 400, "missing id");
+        };
+        let Some(ttl_days) = Self::parse_ttl_days(&body) else {
+            return json_error(stream, 400, "ttl_days must be a non-negative integer");
+        };
+        let tokens = self
+            .store
+            .list_tokens(Some(&principal.tenant_id))
+            .unwrap_or_default();
+        if !tokens.iter().any(|t| t.id == id) {
+            return json_error(stream, 403, "token not in tenant");
+        }
+        let ttl_ms = ttl_days.map(|d| d.saturating_mul(DAY_MS));
+        match self.store.rotate_token(id, ttl_ms) {
+            Ok(Some((row, raw))) => {
+                self.audit(
+                    principal,
+                    &principal.tenant_id,
+                    "token.rotate",
+                    "token",
+                    &row.id,
+                    json!({"old_id": id, "expires_ms": row.expires_ms}),
+                );
+                write_json(stream, 200, &json!({"token": row, "raw_token": raw}))
+            }
+            Ok(None) => json_error(stream, 404, "token not found, revoked or expired"),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn parse_ttl_days(body: &Value) -> Option<Option<i64>> {
+        match body.get("ttl_days") {
+            None | Some(Value::Null) => Some(None),
+            Some(v) => v.as_i64().filter(|d| *d >= 0).map(Some),
         }
     }
 
@@ -1271,9 +1413,41 @@ impl Server {
             return json_error(stream, 403, "token not in tenant");
         }
         match self.store.revoke_token(id) {
-            Ok(true) => write_json(stream, 200, &json!({"ok": true, "id": id})),
+            Ok(true) => {
+                self.audit(
+                    principal,
+                    &principal.tenant_id,
+                    "token.revoke",
+                    "token",
+                    id,
+                    json!({}),
+                );
+                write_json(stream, 200, &json!({"ok": true, "id": id}))
+            }
             Ok(false) => json_error(stream, 404, "token not found"),
             Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    /// 写管理审计（审计失败不阻断主操作，但输出错误日志便于排查）。
+    fn audit(
+        &self,
+        principal: &AuthPrincipal,
+        tenant_id: &str,
+        action: &str,
+        target_type: &str,
+        target_id: &str,
+        detail: Value,
+    ) {
+        if let Err(e) = self.store.record_admin_audit(
+            principal,
+            tenant_id,
+            action,
+            target_type,
+            target_id,
+            &detail,
+        ) {
+            eprintln!("[{}] admin audit write failed: {e}", self.service);
         }
     }
 
@@ -1399,7 +1573,17 @@ impl Server {
             .to_owned();
         let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
         match store.save_subscription(&sub, &event, &old.plan, detail) {
-            Ok(()) => write_json(stream, 200, &json!({"subscription": sub, "event": event})),
+            Ok(()) => {
+                self.audit(
+                    principal,
+                    tenant_id,
+                    "subscription.save",
+                    "subscription",
+                    tenant_id,
+                    json!({"plan": sub.plan, "status": sub.status, "event": event}),
+                );
+                write_json(stream, 200, &json!({"subscription": sub, "event": event}))
+            }
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }
@@ -1445,7 +1629,17 @@ impl Server {
         sub.updated_ms = now;
         let detail = body.get("detail").and_then(Value::as_str).unwrap_or("manual");
         match store.save_subscription(&sub, EVENT_RENEWED, &old.plan, detail) {
-            Ok(()) => write_json(stream, 200, &json!({"subscription": sub})),
+            Ok(()) => {
+                self.audit(
+                    principal,
+                    tenant_id,
+                    "subscription.renew",
+                    "subscription",
+                    tenant_id,
+                    json!({"days": days, "renewed_count": sub.renewed_count}),
+                );
+                write_json(stream, 200, &json!({"subscription": sub}))
+            }
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }
@@ -1485,7 +1679,17 @@ impl Server {
         };
         let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
         match store.save_subscription(&sub, event, &old.plan, detail) {
-            Ok(()) => write_json(stream, 200, &json!({"subscription": sub, "event": event})),
+            Ok(()) => {
+                self.audit(
+                    principal,
+                    tenant_id,
+                    "subscription.cancel",
+                    "subscription",
+                    tenant_id,
+                    json!({"immediately": immediately, "event": event}),
+                );
+                write_json(stream, 200, &json!({"subscription": sub, "event": event}))
+            }
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }
@@ -1518,7 +1722,17 @@ impl Server {
         sub.updated_ms = now;
         let detail = body.get("detail").and_then(Value::as_str).unwrap_or("payment failed");
         match store.save_subscription(&sub, EVENT_PAST_DUE, &old.plan, detail) {
-            Ok(()) => write_json(stream, 200, &json!({"subscription": sub})),
+            Ok(()) => {
+                self.audit(
+                    principal,
+                    tenant_id,
+                    "subscription.mark_past_due",
+                    "subscription",
+                    tenant_id,
+                    json!({"from_plan": old.plan, "detail": detail}),
+                );
+                write_json(stream, 200, &json!({"subscription": sub}))
+            }
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }
@@ -1539,6 +1753,7 @@ impl Server {
                 "uptime_ms": (now - self.started_ms).max(0),
                 "multi_tenant": self.multi_tenant,
                 "rate_limit_per_min": self.rate_limit_per_min,
+                "token_ttl_days": self.token_ttl_days,
                 "requests_total": self.requests_total.load(Ordering::Relaxed),
                 "requests_limited": self.requests_limited.load(Ordering::Relaxed),
                 "settled_total": self.settled_total.load(Ordering::Relaxed),

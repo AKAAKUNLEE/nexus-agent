@@ -149,6 +149,7 @@ fn subscription_due_settlement_startup_endpoint_and_request_throttle() {
         service: "cloud",
         multi_tenant: true,
         rate_limit_per_min: 0,
+        token_ttl_days: 0,
     })
     .expect("spawn settlement cloud");
     let port = running.port;
@@ -291,6 +292,7 @@ fn billing_csv_export_bom_scope_and_formula_escaping() {
         service: "cloud",
         multi_tenant: true,
         rate_limit_per_min: 0,
+        token_ttl_days: 0,
     })
     .expect("spawn csv cloud");
     let port = running.port;
@@ -364,6 +366,7 @@ fn tenant_rate_limit_and_admin_health_diagnostics() {
         service: "cloud",
         multi_tenant: true,
         rate_limit_per_min: 3,
+        token_ttl_days: 0,
     })
     .expect("spawn rate-limited cloud");
     let port = running.port;

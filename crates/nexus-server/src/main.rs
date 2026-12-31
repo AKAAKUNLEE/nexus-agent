@@ -14,7 +14,7 @@
 //! 协议实现见 [`nexus_server::mcp`]，子命令见 [`nexus_server::cli`]，
 //! HTTP 壳见 [`nexus_server::serve`]，能力装配见 [`nexus_server::engine`]。
 
-use nexus_server::{VERSION, cli, engine, mcp, serve};
+use nexus_server::{VERSION, backup, cli, engine, mcp, serve};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -27,6 +27,9 @@ fn main() {
         }
         Some("--cloud") | Some("cloud") => {
             std::process::exit(serve::dispatch(&args[1..], "cloud"));
+        }
+        Some("backup") | Some("restore") => {
+            std::process::exit(backup::dispatch(&args));
         }
         _ => std::process::exit(cli::dispatch(&args)),
     }

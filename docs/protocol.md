@@ -178,4 +178,15 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
 - **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
 - **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
-- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`requests_total`、`requests_limited`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 新增 `schema_version` 字段（当前 5）。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 新增 `schema_version` 字段（当前 6）。
+
+### 安全与可运维性（M4，schema v6）
+
+- **令牌过期与轮换**：`api_tokens.expires_ms`（Unix 毫秒，`NULL` 表示永不过期）由 `issue_token_with_ttl` 写入；`authenticate_token` 以 `expires_ms > now` 拒绝过期令牌（401）。`--token-ttl-days N`（默认 90，`0` 永不过期）控制服务引导令牌与新建令牌默认有效期。`POST /api/admin/tokens` 支持可选 `ttl_days`；`POST /api/admin/tokens/rotate` 接受 `{"id": "...", "ttl_days": N?}`，单事务撤销旧令牌并签发新令牌（未指定 `ttl_days` 时继承旧令牌剩余有效期，明文仅返回一次；已撤销/过期返回 404）。
+- **管理操作审计**：`admin_audit` 表记录租户/用户/令牌/订阅/结算写操作，含操作者 ID/用户名/角色、作用租户、动作、目标与脱敏详情（绝不记录明文令牌）。`GET /api/admin/audit?tenant_id=&action=&before_seq=&limit=` 按 seq 倒序返回；owner 可跨租户（省略 `tenant_id` 为全平台），普通 admin 仅限本租户。
+- **在线备份与恢复**：`nexus-server backup --out FILE [--db PATH]` 与 `nexus-server restore --from FILE [--db PATH]` 基于 SQLite Backup API，WAL 库无需停服；备份产物为单文件 `DELETE` 日志模式，前后均做 `PRAGMA integrity_check` 与 `user_version` 校验；stdout 输出单行 JSON 报告，失败退出码 2。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/admin/tokens/rotate` | POST | 原子轮换令牌（`id`、可选 `ttl_days`），旧令牌立即失效，返回 `token` 与一次性 `raw_token` |
+| `/api/admin/audit` | GET | 管理操作审计查询（`tenant_id`、`action`、`before_seq`、`limit`） |

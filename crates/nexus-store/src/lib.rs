@@ -7,6 +7,8 @@
 
 mod approval_repo;
 mod audit;
+mod admin_audit_repo;
+mod backup_repo;
 mod billing_repo;
 mod bundle;
 mod checkpoint;
@@ -16,6 +18,8 @@ mod subscription_repo;
 mod task_repo;
 mod tenant_repo;
 
+pub use admin_audit_repo::AdminAuditEntry;
+pub use backup_repo::BackupReport;
 pub use approval_repo::{
     APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, ApprovalInput, ApprovalRow,
 };

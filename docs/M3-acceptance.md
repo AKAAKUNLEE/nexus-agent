@@ -61,3 +61,14 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 18 | 租户令牌桶限流（429 + `Retry-After`，`--rate-limit-per-min` 可调、按租户隔离）与运行态诊断 `/api/admin/health`、`/healthz` `schema_version` | 通过 | `tests/production_hardening.rs::tenant_rate_limit_and_admin_health_diagnostics` |
 
 运维提示：`--rate-limit-per-min 0` 可关闭限流；管理后台 `/admin` 概览页展示 `schema_version`、限流与 429 计数、已结算订阅数，订阅页提供「立即结算到期」，账单页提供「导出 CSV」。
+
+## M4 安全与可运维性（v0.5.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 19 | Schema v6：`api_tokens.expires_ms` 与 `admin_audit` 表，旧库平滑升级 | 通过 | `migrate.rs`、`tests/store.rs`（SCHEMA_VERSION=6） |
+| 20 | 令牌 TTL 签发、过期 401、`--token-ttl-days`、原子轮换（旧令牌即刻失效/继承剩余有效期） | 通过 | `tenant_repo.rs::token_ttl_expiry_and_atomic_rotation`、`tests/m4_security.rs::token_ttl_expiry_and_rotation_endpoints` |
+| 21 | 管理面写操作全量审计，按角色/租户/动作/游标查询，审计不泄露明文令牌 | 通过 | `admin_audit_repo.rs::admin_audit_scope_action_and_cursor`、`tests/m4_security.rs::admin_audit_trail_scope_action_and_cursor` |
+| 22 | SQLite 在线备份/恢复（WAL 安全、完整性校验、CLI JSON 报告） | 通过 | `backup_repo.rs::online_backup_and_restore_roundtrip`、`tests/m4_security.rs::online_backup_and_restore_cli_while_server_running` |
+
+运维提示：`--token-ttl-days 0` 关闭令牌自动过期；`nexus-server backup --out snapshot.db` 可在服务运行中生成一致性单文件快照，`restore --from snapshot.db` 可在线恢复。管理后台 `/admin` 新增「操作审计」页与令牌「轮换」按钮。

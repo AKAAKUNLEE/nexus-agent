@@ -82,6 +82,7 @@ fn multi_tenant_bootstrap_once_and_restart_reuses_tenant() {
         service: "cloud",
         multi_tenant: true,
         rate_limit_per_min: 0,
+        token_ttl_days: 0,
     };
     let first = spawn(opts()).expect("spawn first");
     let port = first.port;
@@ -145,6 +146,7 @@ fn multi_tenant_isolation_admin_api_and_token_revocation() {
         service: "cloud",
         multi_tenant: true,
         rate_limit_per_min: 0,
+        token_ttl_days: 0,
     })
     .expect("spawn multi-tenant cloud");
     let port = running.port;
@@ -330,6 +332,7 @@ fn quota_gate_and_billing_ledger() {
         service: "cloud",
         multi_tenant: true,
         rate_limit_per_min: 0,
+        token_ttl_days: 0,
     })
     .expect("spawn billing cloud");
     let port = running.port;

@@ -47,6 +47,8 @@ pub struct TokenRow {
     pub created_ms: i64,
     pub last_used_ms: Option<i64>,
     pub revoked_ms: Option<i64>,
+    /// `None` 表示永不过期；否则 Unix 毫秒时间戳，过期即 401。
+    pub expires_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -296,18 +298,30 @@ impl Store {
 
     // ---------- api tokens ----------
 
-    /// 签发用户令牌；返回 `(令牌元数据, 明文令牌)`，明文只返回这一次。
+    /// 签发用户令牌；返回 `(令牌元数据, 明文令牌)`，明文只返回这一次（永不过期）。
     pub fn issue_token(&self, user_id: &str, label: &str) -> Result<(TokenRow, String)> {
+        self.issue_token_with_ttl(user_id, label, None)
+    }
+
+    /// 签发带有效期（毫秒）的用户令牌；`ttl_ms=None` 表示永不过期。
+    pub fn issue_token_with_ttl(
+        &self,
+        user_id: &str,
+        label: &str,
+        ttl_ms: Option<i64>,
+    ) -> Result<(TokenRow, String)> {
         let raw = format!("nt_{}", random_hex(32));
         let hash = sha256_hex(raw.as_bytes());
+        let now = now_ms();
         let row = TokenRow {
             id: format!("tok_{}", random_hex(8)),
             user_id: user_id.to_owned(),
             tenant_id: String::new(),
             label: label.trim().to_owned(),
-            created_ms: now_ms(),
+            created_ms: now,
             last_used_ms: None,
             revoked_ms: None,
+            expires_ms: ttl_ms.map(|ttl| now.saturating_add(ttl.max(1))),
         };
         self.with_conn(|c| {
             let tenant_id: Option<String> = c
@@ -319,18 +333,62 @@ impl Store {
             let mut row = row;
             row.tenant_id = tenant_id;
             c.execute(
-                "INSERT INTO api_tokens(id, user_id, tenant_id, token_hash, label, created_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![row.id, row.user_id, row.tenant_id, hash, row.label, row.created_ms],
+                "INSERT INTO api_tokens(id, user_id, tenant_id, token_hash, label, created_ms, expires_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    row.id,
+                    row.user_id,
+                    row.tenant_id,
+                    hash,
+                    row.label,
+                    row.created_ms,
+                    row.expires_ms,
+                ],
             )?;
             Ok((row, raw))
         })
     }
 
+    /// 原子轮换令牌：旧令牌立即撤销，新令牌继承用户与标签并按 `ttl_ms` 设置有效期。
+    /// 旧令牌不存在、已撤销或已过期时返回 `None`（不签发新令牌）。
+    pub fn rotate_token(
+        &self,
+        token_id: &str,
+        ttl_ms: Option<i64>,
+    ) -> Result<Option<(TokenRow, String)>> {
+        let now = now_ms();
+        let old = self.with_conn(|c| {
+            let found: Option<(String, String, String, Option<i64>)> = c
+                .query_row(
+                    "SELECT user_id, label, tenant_id, expires_ms
+                     FROM api_tokens WHERE id = ?1 AND revoked_ms IS NULL
+                       AND (expires_ms IS NULL OR expires_ms > ?2)",
+                    params![token_id, now],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((user_id, label, tenant_id, expires_ms)) = found else {
+                return Ok(None);
+            };
+            c.execute(
+                "UPDATE api_tokens SET revoked_ms = ?2 WHERE id = ?1 AND revoked_ms IS NULL",
+                params![token_id, now],
+            )?;
+            Ok(Some((user_id, label, tenant_id, expires_ms)))
+        })?;
+        let Some((user_id, label, _tenant_id, old_expires)) = old else {
+            return Ok(None);
+        };
+        // 未显式指定 TTL 时沿用旧令牌剩余有效期（永不过期令牌仍为永不过期）。
+        let effective_ttl = ttl_ms.or_else(|| old_expires.map(|end| (end - now).max(1)));
+        let (row, raw) = self.issue_token_with_ttl(&user_id, &label, effective_ttl)?;
+        Ok(Some((row, raw)))
+    }
+
     pub fn list_tokens(&self, tenant_id: Option<&str>) -> Result<Vec<TokenRow>> {
         self.with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT id, user_id, tenant_id, label, created_ms, last_used_ms, revoked_ms
+                "SELECT id, user_id, tenant_id, label, created_ms, last_used_ms, revoked_ms, expires_ms
                  FROM api_tokens WHERE (?1 IS NULL OR tenant_id = ?1)
                  ORDER BY created_ms ASC, id ASC",
             )?;
@@ -343,6 +401,7 @@ impl Store {
                     created_ms: row.get(4)?,
                     last_used_ms: row.get(5)?,
                     revoked_ms: row.get(6)?,
+                    expires_ms: row.get(7)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -371,12 +430,13 @@ impl Store {
         })
     }
 
-    /// 校验明文令牌并解析用户/租户主体；无效或已撤销返回 `None`。
+    /// 校验明文令牌并解析用户/租户主体；无效、已撤销或已过期返回 `None`。
     pub fn authenticate_token(&self, raw: &str) -> Result<Option<AuthPrincipal>> {
         if !raw.starts_with("nt_") {
             return Ok(None);
         }
         let hash = sha256_hex(raw.as_bytes());
+        let now = now_ms();
         self.with_conn(|c| {
             let found: Option<(String, String, String, String, String, String)> = c
                 .query_row(
@@ -384,8 +444,9 @@ impl Store {
                      FROM api_tokens t
                      JOIN users u ON u.id = t.user_id
                      JOIN tenants tn ON tn.id = t.tenant_id
-                     WHERE t.token_hash = ?1 AND t.revoked_ms IS NULL",
-                    params![hash],
+                     WHERE t.token_hash = ?1 AND t.revoked_ms IS NULL
+                       AND (t.expires_ms IS NULL OR t.expires_ms > ?2)",
+                    params![hash, now],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
@@ -394,7 +455,7 @@ impl Store {
             };
             c.execute(
                 "UPDATE api_tokens SET last_used_ms = ?2 WHERE id = ?1",
-                params![token_id, now_ms()],
+                params![token_id, now],
             )?;
             Ok(Some(AuthPrincipal {
                 token_id,
@@ -479,7 +540,7 @@ mod tests {
     #[test]
     fn tenant_user_token_lifecycle_and_task_claim() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.user_version().unwrap(), 5);
+        assert_eq!(store.user_version().unwrap(), 6);
         let t1 = store.create_tenant("Alpha", "pro").unwrap();
         let t2 = store.create_tenant("Beta", "free").unwrap();
         let owner = store.create_user(&t1.id, "owner", ROLE_OWNER).unwrap();
@@ -522,5 +583,41 @@ mod tests {
         assert!(store.revoke_token(&row.id).unwrap());
         assert!(store.authenticate_token(&raw1).unwrap().is_none());
         assert!(store.authenticate_token(&raw2).unwrap().is_some());
+    }
+
+    #[test]
+    fn token_ttl_expiry_and_atomic_rotation() {
+        let store = Store::open_in_memory().unwrap();
+        let t = store.create_tenant("TTL", "free").unwrap();
+        let user = store.create_user(&t.id, "ttl-owner", ROLE_OWNER).unwrap();
+        let (row, raw) = store.issue_token_with_ttl(&user.id, "short", Some(60_000)).unwrap();
+        assert!(row.expires_ms.is_some());
+        assert!(store.authenticate_token(&raw).unwrap().is_some());
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE api_tokens SET expires_ms = ?2 WHERE id = ?1",
+                    params![row.id, now_ms() - 1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.authenticate_token(&raw).unwrap().is_none());
+        assert!(store.rotate_token(&row.id, None).unwrap().is_none());
+
+        let (imm, raw_imm) = store.issue_token(&user.id, "immortal").unwrap();
+        assert_eq!(imm.expires_ms, None);
+        let (rot, raw_rot) = store.rotate_token(&imm.id, Some(30_000)).unwrap().unwrap();
+        assert_ne!(raw_rot, raw_imm);
+        assert!(rot.expires_ms.is_some());
+        assert!(store.authenticate_token(&raw_imm).unwrap().is_none());
+        assert!(store.authenticate_token(&raw_rot).unwrap().is_some());
+
+        let (rot2, raw_rot2) = store.rotate_token(&rot.id, None).unwrap().unwrap();
+        assert!(rot2.expires_ms.is_some());
+        assert!(rot2.expires_ms.unwrap() >= rot.expires_ms.unwrap());
+        assert!(store.authenticate_token(&raw_rot).unwrap().is_none());
+        assert!(store.authenticate_token(&raw_rot2).unwrap().is_some());
+        assert!(store.rotate_token("tok_missing", None).unwrap().is_none());
     }
 }

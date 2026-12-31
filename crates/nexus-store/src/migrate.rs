@@ -33,6 +33,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 5,
         sql: SCHEMA_V5,
     },
+    Migration {
+        version: 6,
+        sql: SCHEMA_V6,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -219,6 +223,31 @@ CREATE TABLE IF NOT EXISTS billing_events (
 );
 CREATE INDEX IF NOT EXISTS idx_billing_events_tenant ON billing_events(tenant_id, id);
 CREATE INDEX IF NOT EXISTS idx_billing_events_kind ON billing_events(kind);
+"#;
+
+/// v6：令牌有效期与轮换（M4-A）+ 管理操作审计账本（M4-B）。
+///
+/// - `api_tokens.expires_ms` 为 Unix 毫秒时间戳，`NULL` 表示永不过期；
+///   鉴权时以 `expires_ms > now` 拒绝过期令牌，轮换时旧令牌原子撤销；
+/// - `admin_audit` 独立记录管理面写操作（租户/用户/令牌/订阅/结算），
+///   与任务级 `audit_log` 分离，便于按角色与租户范围追溯合规事件。
+const SCHEMA_V6: &str = r#"
+ALTER TABLE api_tokens ADD COLUMN expires_ms INTEGER;
+CREATE TABLE IF NOT EXISTS admin_audit (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms          INTEGER NOT NULL,
+    actor_user_id  TEXT NOT NULL,
+    actor_username TEXT NOT NULL,
+    actor_role     TEXT NOT NULL,
+    tenant_id      TEXT NOT NULL,
+    action         TEXT NOT NULL,
+    target_type    TEXT NOT NULL,
+    target_id      TEXT NOT NULL DEFAULT '',
+    detail_json    TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_tenant ON admin_audit(tenant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit(action, seq);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit(ts_ms);
 "#;
 
 /// 读取当前 schema 版本。
