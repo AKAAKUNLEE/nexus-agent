@@ -1,4 +1,4 @@
-# 部署样例（M6-C）
+# 部署样例（M6-C / M7-C）
 
 `deploy/` 提供三种常见部署形态，均围绕同一个 `nexus-server` 内核展开：
 
@@ -42,3 +42,10 @@ nexus-server gc --older-than-days 90 --dry-run --db /var/lib/nexus-agent/nexus.d
 告警 Webhook 仅允许无凭据 `http://` 地址；推荐通过 owner 管理面
 `POST /api/admin/alerts/rules` 的 `webhook_url` 字段配置，或在启动参数中传
 `--alert-webhook http://127.0.0.1:9000/nexus-alert`。
+
+M7 起 `doctor` 额外检查 `alert_silences`（配置/当前生效窗口数）与
+`alert_deliveries`（pending/exhausted 失败投递队列；存在 exhausted 时返回 warn）。
+失败 Webhook 最多自动重试 5 次；在维护窗口可通过
+`POST /api/admin/alerts/silences` 静默告警，通过 `POST /api/admin/alerts/retry`
+立即补投，合规导出使用 `GET /api/admin/audit/export` 与
+`GET /api/admin/alerts/events/export`（UTF-8 BOM CSV）。

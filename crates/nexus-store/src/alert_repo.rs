@@ -205,7 +205,15 @@ impl Store {
     }
 
     pub fn list_alert_events(&self, rule_id: Option<&str>, limit: usize) -> Result<Vec<AlertEvent>> {
-        let limit = limit.clamp(1, 500) as i64;
+        self.list_alert_events_impl(rule_id, limit.clamp(1, 500) as i64)
+    }
+
+    /// 合规导出：单次最多 50_000 条事件。
+    pub fn export_alert_events(&self, rule_id: Option<&str>, limit: usize) -> Result<Vec<AlertEvent>> {
+        self.list_alert_events_impl(rule_id, limit.clamp(1, 50_000) as i64)
+    }
+
+    fn list_alert_events_impl(&self, rule_id: Option<&str>, limit: i64) -> Result<Vec<AlertEvent>> {
         self.with_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT seq, ts_ms, rule_id, rule_name, metric, value, threshold, severity, message, webhook_status, detail_json

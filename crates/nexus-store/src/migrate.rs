@@ -41,6 +41,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 7,
         sql: SCHEMA_V7,
     },
+    Migration {
+        version: 8,
+        sql: SCHEMA_V8,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -287,6 +291,40 @@ CREATE TABLE IF NOT EXISTS alert_events (
 );
 CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_alert_events_rule ON alert_events(rule_id, seq);
+"#;
+
+/// v8：告警维护静默窗口与失败 Webhook 重试队列（M7-A）。
+///
+/// - `alert_silences` 支持按规则或全平台在指定时间窗口内抑制告警触发；
+/// - `alert_deliveries` 持久化失败投递的 JSON 载荷，按指数退避 `next_try_ms`
+///   重试，最多 `max_attempts` 次，`UNIQUE(event_seq, url)` 防止重复排队。
+const SCHEMA_V8: &str = r#"
+CREATE TABLE IF NOT EXISTS alert_silences (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    rule_id     TEXT NOT NULL DEFAULT '',
+    starts_ms   INTEGER NOT NULL,
+    ends_ms     INTEGER NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alert_silences_window ON alert_silences(enabled, starts_ms, ends_ms);
+CREATE TABLE IF NOT EXISTS alert_deliveries (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_seq     INTEGER NOT NULL,
+    url           TEXT NOT NULL,
+    payload_json  TEXT NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    max_attempts  INTEGER NOT NULL DEFAULT 5,
+    next_try_ms   INTEGER NOT NULL,
+    last_status   INTEGER NOT NULL DEFAULT 0,
+    last_error    TEXT NOT NULL DEFAULT '',
+    created_ms    INTEGER NOT NULL,
+    updated_ms    INTEGER NOT NULL,
+    UNIQUE(event_seq, url)
+);
+CREATE INDEX IF NOT EXISTS idx_alert_deliveries_due ON alert_deliveries(next_try_ms, attempts);
 "#;
 
 /// 读取当前 schema 版本。

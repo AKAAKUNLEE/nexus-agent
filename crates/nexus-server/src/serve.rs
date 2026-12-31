@@ -21,15 +21,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nexus_protocol::{Event, PROTOCOL_VERSION, TaskBundle, TaskCard, bundle_fingerprint, validate};
 use nexus_runtime::{ApprovalDecision, ApprovalDecisionSink, Runtime};
 use nexus_store::{
-    AlertRuleInput, AuthPrincipal, DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE,
-    EVENT_PLAN_CHANGED, EVENT_RENEWED, EVENT_TRIAL_STARTED, ROLE_OWNER, Store, SUB_ACTIVE,
-    SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL, Subscription, default_price_micros, utc_day_month,
-    valid_alert_metric, valid_status,
+    AlertDeliveryStats, AlertRuleInput, AlertSilenceInput, AuthPrincipal, DAY_MS, DEFAULT_MAX_DELIVERY_ATTEMPTS,
+    EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED, EVENT_RENEWED,
+    EVENT_TRIAL_STARTED, ROLE_OWNER, Store, SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL,
+    Subscription, default_price_micros, utc_day_month, valid_alert_metric, valid_status,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::alerts::{AlertSample, post_test_webhook, post_webhook, valid_webhook_url};
+use crate::alerts::{AlertSample, alert_payload, post_payload, post_test_webhook, post_webhook, valid_webhook_url};
 
 use crate::cli::status_json;
 use crate::engine::{EngineOptions, open_with_channel_gate};
@@ -45,6 +45,10 @@ const DEFAULT_TOKEN_TTL_DAYS: i64 = 90;
 const MAX_RECENT_REQUESTS: usize = 500;
 /// 告警评估的请求节流间隔（毫秒）。
 const ALERT_INTERVAL_MS: i64 = 60_000;
+/// 失败 Webhook 投递重试的请求节流间隔（毫秒）。
+const DELIVERY_RETRY_INTERVAL_MS: i64 = 30_000;
+/// 投递重试指数退避基数（毫秒）。
+const DELIVERY_BACKOFF_BASE_MS: i64 = 30_000;
 
 /// 每连接线程的请求上下文，供 `X-Request-Id` 响应头、审计关联与请求诊断共用。
 #[derive(Debug, Default, Clone)]
@@ -122,6 +126,7 @@ struct Server {
     recent_requests: Mutex<VecDeque<RequestRecord>>,
     alert_webhook: String,
     last_alert_ms: AtomicI64,
+    last_delivery_ms: AtomicI64,
     stop: Arc<AtomicBool>,
 }
 
@@ -302,8 +307,13 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
         recent_requests: Mutex::new(VecDeque::with_capacity(MAX_RECENT_REQUESTS)),
         alert_webhook: options.alert_webhook.clone(),
         last_alert_ms: AtomicI64::new(boot_ms),
+        last_delivery_ms: AtomicI64::new(boot_ms),
         stop: Arc::clone(&stop),
     });
+    // M7-B：启动时立即重试上次进程遗留的到期 Webhook 投递。
+    if let Err(e) = server.retry_due_deliveries() {
+        eprintln!("[{}] startup delivery retry failed: {e}", options.service);
+    }
     let stop_thread = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
         while !stop_thread.load(Ordering::Relaxed) {
@@ -857,6 +867,7 @@ impl Server {
         }
         self.maybe_settle_due();
         self.maybe_evaluate_alerts(false);
+        self.maybe_retry_deliveries();
         if req.path == "/healthz" {
             return write_json(
                 stream,
@@ -891,6 +902,11 @@ impl Server {
             && req.path != "/api/admin/requests"
             && req.path != "/api/admin/alerts/evaluate"
             && req.path != "/api/admin/alerts/test"
+            && req.path != "/api/admin/alerts/silences"
+            && req.path != "/api/admin/alerts/deliveries"
+            && req.path != "/api/admin/alerts/retry"
+            && req.path != "/api/admin/audit/export"
+            && req.path != "/api/admin/alerts/events/export"
             && req.path != "/metrics"
             && let Some(retry) = self.rate_limited(&principal.tenant_id)
         {
@@ -1150,8 +1166,16 @@ impl Server {
             ("POST", "/api/admin/alerts/rules") => self.admin_save_alert_rule(stream, req, principal),
             ("POST", "/api/admin/alerts/rules/delete") => self.admin_delete_alert_rule(stream, req, principal),
             ("GET", "/api/admin/alerts/events") => self.admin_alert_events(stream, req, principal),
+            ("GET", "/api/admin/alerts/events/export") => {
+                self.admin_alert_events_export(stream, req, principal)
+            }
             ("POST", "/api/admin/alerts/evaluate") => self.admin_evaluate_alerts(stream, principal),
             ("POST", "/api/admin/alerts/test") => self.admin_test_alert_webhook(stream, req, principal),
+            ("GET", "/api/admin/alerts/silences") => self.admin_alert_silences(stream, principal),
+            ("POST", "/api/admin/alerts/silences") => self.admin_save_alert_silence(stream, req, principal),
+            ("POST", "/api/admin/alerts/silences/delete") => self.admin_delete_alert_silence(stream, req, principal),
+            ("GET", "/api/admin/alerts/deliveries") => self.admin_alert_deliveries(stream, req, principal),
+            ("POST", "/api/admin/alerts/retry") => self.admin_retry_alert_deliveries(stream, req, principal),
             // ---------- M3-C 订阅生命周期与转化指标 ----------
             ("GET", "/api/admin/subscriptions") => {
                 match self.admin_scope_tenant(req, principal) {
@@ -1232,6 +1256,7 @@ impl Server {
                 }
                 Err(msg) => json_error(stream, 403, msg),
             },
+            ("GET", "/api/admin/audit/export") => self.admin_audit_export(stream, req, principal),
             ("GET", "/api/admin/events") => match self.admin_scope_tenant(req, principal) {
                 Ok(tenant_id) => {
                     let limit = req
@@ -1927,6 +1952,8 @@ impl Server {
         let audit_total = self.store.admin_audit_count(None).unwrap_or(0);
         let alert_rules = self.store.list_alert_rules().map(|r| r.len() as i64).unwrap_or(0);
         let alert_events = self.store.alert_events_count().unwrap_or(0);
+        let alert_silences = self.store.list_alert_silences().map(|r| r.len() as i64).unwrap_or(0);
+        let delivery_stats: AlertDeliveryStats = self.store.alert_deliveries_stats().unwrap_or_default();
         let (day, _) = utc_day_month();
         let usage = self.store.usage_window_all(&day).unwrap_or_default();
         let subscriptions = self.store.metrics_snapshot().ok();
@@ -1954,6 +1981,9 @@ impl Server {
             ("Configured alert rules.", "nexus_server_alert_rules_total", alert_rules),
             ("Triggered alert events.", "nexus_server_alert_events_total", alert_events),
             ("Global alert webhook configured.", "nexus_server_alert_webhook_configured", i64::from(!self.alert_webhook.is_empty())),
+            ("Configured alert silence windows.", "nexus_server_alert_silences_total", alert_silences),
+            ("Pending webhook delivery retries.", "nexus_server_alert_deliveries_pending", delivery_stats.pending),
+            ("Exhausted webhook deliveries.", "nexus_server_alert_deliveries_exhausted", delivery_stats.exhausted),
             ("Recent request ring buffer length.", "nexus_server_recent_requests", recent_len as i64),
             ("Tasks recorded today.", "nexus_server_usage_tasks_today", usage.tasks),
             ("Tokens in recorded today.", "nexus_server_usage_tokens_in_today", usage.tokens_in),
@@ -2064,12 +2094,37 @@ impl Server {
         if let Err(e) = self.evaluate_alerts_now() {
             eprintln!("[{}] alert evaluation failed: {e}", self.service);
         }
+        if let Err(e) = self.retry_due_deliveries() {
+            eprintln!("[{}] alert delivery retry failed: {e}", self.service);
+        }
     }
 
-    fn evaluate_alerts_now(&self) -> std::result::Result<usize, String> {
+    /// M7-B：失败 Webhook 投递重试（30s 请求节流，60s 评估时也会顺带执行）。
+    fn maybe_retry_deliveries(&self) {
+        let now = now_ms();
+        let last = self.last_delivery_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < DELIVERY_RETRY_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_delivery_ms
+            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Err(e) = self.retry_due_deliveries() {
+            eprintln!("[{}] alert delivery retry failed: {e}", self.service);
+        }
+    }
+
+    /// 返回 `(triggered, silenced)`：实际触发数与被维护静默窗口抑制的规则数。
+    fn evaluate_alerts_now(&self) -> std::result::Result<(usize, usize), String> {
         let rules = self.store.list_alert_rules().map_err(|e| e.to_string())?;
         let sample = self.alert_sample();
+        let now = now_ms();
         let mut triggered = 0;
+        let mut silenced = 0;
         for rule in rules {
             if !rule.enabled {
                 continue;
@@ -2078,6 +2133,15 @@ impl Server {
                 continue;
             };
             if value < rule.threshold {
+                continue;
+            }
+            if let Some(silence) = self
+                .store
+                .active_alert_silence(&rule.id, now)
+                .map_err(|e| e.to_string())?
+            {
+                silenced += 1;
+                eprintln!("[{}] alert suppressed by silence {}: {}", self.service, silence.id, rule.id);
                 continue;
             }
             let severity = if value >= rule.threshold * 2.0 && rule.threshold > 0.0 {
@@ -2103,9 +2167,57 @@ impl Server {
             if let Err(e) = self.store.set_alert_webhook_status(event.seq, status) {
                 eprintln!("[{}] record alert webhook status failed: {e}", self.service);
             }
+            // M7-B：投递失败进入持久化重试队列，按指数退避补投，不丢告警。
+            if status != 0 && !(200..300).contains(&status)
+                && let Err(e) = self.store.enqueue_alert_delivery(
+                    event.seq,
+                    url,
+                    &alert_payload(&event),
+                    DELIVERY_BACKOFF_BASE_MS,
+                    DEFAULT_MAX_DELIVERY_ATTEMPTS,
+                )
+            {
+                eprintln!("[{}] enqueue alert delivery failed: {e}", self.service);
+            }
             triggered += 1;
         }
-        Ok(triggered)
+        Ok((triggered, silenced))
+    }
+
+    /// 处理到期的失败投递；成功即出队并回填事件状态，失败按 2^attempts 退避。
+    fn retry_due_deliveries(&self) -> std::result::Result<usize, String> {
+        let now = now_ms();
+        let due = self
+            .store
+            .list_due_alert_deliveries(now, 20)
+            .map_err(|e| e.to_string())?;
+        let mut processed = 0;
+        for delivery in due {
+            let status = post_payload(&delivery.url, &delivery.payload, "nexus.alert");
+            if (200..300).contains(&status) {
+                self.store
+                    .set_alert_webhook_status(delivery.event_seq, status)
+                    .map_err(|e| e.to_string())?;
+                self.store
+                    .complete_alert_delivery(delivery.seq)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let factor = 1i64 << (delivery.attempts.clamp(0, 6) as u32);
+                let delay = DELIVERY_BACKOFF_BASE_MS
+                    .saturating_mul(factor)
+                    .min(30 * 60 * 1000);
+                let err = if status < 0 {
+                    "connection failed".to_owned()
+                } else {
+                    format!("HTTP {status}")
+                };
+                self.store
+                    .record_alert_delivery_attempt(delivery.seq, status, now.saturating_add(delay), &err)
+                    .map_err(|e| e.to_string())?;
+            }
+            processed += 1;
+        }
+        Ok(processed)
     }
 
     fn admin_alert_rules(&self, stream: &mut TcpStream, principal: &AuthPrincipal) -> std::io::Result<()> {
@@ -2216,8 +2328,8 @@ impl Server {
         let last = now_ms();
         self.last_alert_ms.store(last, Ordering::Relaxed);
         match self.evaluate_alerts_now() {
-            Ok(triggered) => match self.store.list_alert_events(None, 20) {
-                Ok(events) => write_json(stream, 200, &json!({"ok": true, "triggered": triggered, "events": events})),
+            Ok((triggered, silenced)) => match self.store.list_alert_events(None, 20) {
+                Ok(events) => write_json(stream, 200, &json!({"ok": true, "triggered": triggered, "silenced": silenced, "events": events})),
                 Err(e) => json_error(stream, 500, &e.to_string()),
             },
             Err(e) => json_error(stream, 500, &e),
@@ -2245,6 +2357,145 @@ impl Server {
         let status = post_test_webhook(url);
         let ok = (200..300).contains(&status);
         write_json(stream, if ok { 200 } else { 502 }, &json!({"ok": ok, "status": status}))
+    }
+
+    /// M7-B：owner 查询维护静默窗口。
+    fn admin_alert_silences(&self, stream: &mut TcpStream, principal: &AuthPrincipal) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        match self.store.list_alert_silences() {
+            Ok(silences) => write_json(stream, 200, &json!({"count": silences.len(), "silences": silences})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    /// M7-B：owner 保存静默窗口（`rule_id` 为空表示全平台）。
+    fn admin_save_alert_silence(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return json_error(stream, 400, "invalid JSON body"),
+        };
+        let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        let rule_id = body.get("rule_id").and_then(Value::as_str).unwrap_or("").trim();
+        let starts_ms = body.get("starts_ms").and_then(Value::as_i64).unwrap_or(-1);
+        let ends_ms = body.get("ends_ms").and_then(Value::as_i64).unwrap_or(-1);
+        let reason = body.get("reason").and_then(Value::as_str).unwrap_or("").trim();
+        let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return json_error(stream, 400, "invalid silence id");
+        }
+        if name.is_empty() || name.len() > 120 || reason.len() > 500 || rule_id.len() > 64 {
+            return json_error(stream, 400, "invalid silence name, reason or rule_id");
+        }
+        if starts_ms < 0 || ends_ms <= starts_ms || ends_ms.saturating_sub(starts_ms) > 30 * DAY_MS {
+            return json_error(stream, 400, "invalid silence window (max 30 days)");
+        }
+        match self.store.save_alert_silence(AlertSilenceInput {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            rule_id: rule_id.to_owned(),
+            starts_ms,
+            ends_ms,
+            reason: reason.to_owned(),
+            enabled,
+        }) {
+            Ok(silence) => {
+                self.audit(principal, &principal.tenant_id, "alert_silence.save", "alert_silence", id, json!({"rule_id": rule_id}));
+                write_json(stream, 200, &json!({"silence": silence}))
+            }
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn admin_delete_alert_silence(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(_) => return json_error(stream, 400, "invalid JSON body"),
+        };
+        let Some(id) = body.get("id").and_then(Value::as_str) else {
+            return json_error(stream, 400, "id required");
+        };
+        match self.store.delete_alert_silence(id) {
+            Ok(true) => {
+                self.audit(principal, &principal.tenant_id, "alert_silence.delete", "alert_silence", id, json!({}));
+                write_json(stream, 200, &json!({"ok": true, "id": id}))
+            }
+            Ok(false) => json_error(stream, 404, "alert silence not found"),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    /// M7-B：owner 查看失败 Webhook 重试队列。
+    fn admin_alert_deliveries(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let limit = req.query("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+        match self.store.list_alert_deliveries(req.query("status"), limit) {
+            Ok(deliveries) => match self.store.alert_deliveries_stats() {
+                Ok(stats) => write_json(stream, 200, &json!({"count": deliveries.len(), "stats": stats, "deliveries": deliveries})),
+                Err(e) => json_error(stream, 500, &e.to_string()),
+            },
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    /// M7-B：owner 手动触发重试；可指定 `seq` 重置单条退避并立即补投。
+    fn admin_retry_alert_deliveries(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
+        let mut reset = 0;
+        if let Some(seq) = body.get("seq").and_then(Value::as_i64) {
+            if let Err(e) = self.store.reset_alert_delivery_for_retry(seq) {
+                return json_error(stream, 500, &e.to_string());
+            }
+            reset = 1;
+        } else if body.get("all").and_then(Value::as_bool).unwrap_or(false)
+            && let Ok(due) = self.store.list_due_alert_deliveries(now_ms(), 100)
+        {
+            for delivery in due {
+                if self.store.reset_alert_delivery_for_retry(delivery.seq).unwrap_or(false) {
+                    reset += 1;
+                }
+            }
+        }
+        match self.retry_due_deliveries() {
+            Ok(processed) => {
+                self.audit(principal, &principal.tenant_id, "alert_delivery.retry", "alert_delivery", "", json!({"reset": reset, "processed": processed}));
+                write_json(stream, 200, &json!({"ok": true, "reset": reset, "processed": processed}))
+            }
+            Err(e) => json_error(stream, 500, &e),
+        }
     }
 
     /// M3-D3：运行态诊断（鉴权后可用；限流时不拦截，便于排查）。
@@ -2277,6 +2528,9 @@ impl Server {
                 "alert_rules": self.store.list_alert_rules().map(|r| r.len() as i64).unwrap_or(0),
                 "alert_events": self.store.alert_events_count().unwrap_or(0),
                 "alert_webhook_configured": !self.alert_webhook.is_empty(),
+                "alert_silences": self.store.list_alert_silences().map(|r| r.len() as i64).unwrap_or(0),
+                "alert_deliveries_pending": self.store.alert_deliveries_stats().map(|s| s.pending).unwrap_or(0),
+                "alert_deliveries_exhausted": self.store.alert_deliveries_stats().map(|s| s.exhausted).unwrap_or(0),
                 "settled_total": self.settled_total.load(Ordering::Relaxed),
                 "last_settle_ms": self.last_settle_ms.load(Ordering::Relaxed),
                 "tenants_total": tenants_total,
@@ -2331,6 +2585,134 @@ impl Server {
         let extra = format!(
             "Content-Disposition: attachment; filename=\"billing-{period}-{}.csv\"\r\n",
             csv_text(tenant_id)
+        );
+        write_response_with(
+            stream,
+            200,
+            "text/csv; charset=utf-8",
+            csv.as_bytes(),
+            &extra,
+        )
+    }
+
+    /// M7-C：管理审计合规 CSV 导出（UTF-8 BOM、公式注入转义）。
+    /// owner 可导出全平台或指定租户，普通 admin 仅限本租户。
+    fn admin_audit_export(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let scope = match self.admin_scope_tenant(req, principal) {
+            Ok(scope) => scope,
+            Err(msg) => return json_error(stream, 403, msg),
+        };
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(1000)
+            .clamp(1, 50_000);
+        let before_seq = req.query("before_seq").and_then(|v| v.parse::<i64>().ok());
+        let entries = match self
+            .store
+            .export_admin_audit(scope, req.query("action"), before_seq, limit)
+        {
+            Ok(rows) => rows,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let mut csv = String::from("\u{feff}");
+        csv.push_str(
+            "seq,ts_ms,actor_user_id,actor_username,actor_role,tenant_id,action,target_type,target_id,detail_json\r\n",
+        );
+        for e in &entries {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{}\r\n",
+                e.seq,
+                e.ts_ms,
+                csv_text(&e.actor_user_id),
+                csv_text(&e.actor_username),
+                csv_text(&e.actor_role),
+                csv_text(&e.tenant_id),
+                csv_text(&e.action),
+                csv_text(&e.target_type),
+                csv_text(&e.target_id),
+                csv_text(&e.detail.to_string()),
+            ));
+        }
+        let (day, _) = utc_day_month();
+        let scope_name = scope.unwrap_or("all");
+        self.audit(
+            principal,
+            &principal.tenant_id,
+            "audit.export",
+            "audit",
+            scope_name,
+            json!({"scope_tenant": scope_name, "count": entries.len()}),
+        );
+        let extra = format!(
+            "Content-Disposition: attachment; filename=\"admin-audit-{}-{}.csv\"\r\n",
+            csv_text(scope_name),
+            csv_text(&day)
+        );
+        write_response_with(
+            stream,
+            200,
+            "text/csv; charset=utf-8",
+            csv.as_bytes(),
+            &extra,
+        )
+    }
+
+    /// M7-C：告警事件合规 CSV 导出（owner 独占，UTF-8 BOM + 公式注入转义）。
+    fn admin_alert_events_export(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if !self.require_owner(stream, principal) {
+            return Ok(());
+        }
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1000)
+            .clamp(1, 50_000);
+        let events = match self.store.export_alert_events(req.query("rule_id"), limit) {
+            Ok(rows) => rows,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let mut csv = String::from("\u{feff}");
+        csv.push_str(
+            "seq,ts_ms,rule_id,rule_name,metric,value,threshold,severity,message,webhook_status,detail_json\r\n",
+        );
+        for e in &events {
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{}\r\n",
+                e.seq,
+                e.ts_ms,
+                csv_text(&e.rule_id),
+                csv_text(&e.rule_name),
+                csv_text(&e.metric),
+                e.value,
+                e.threshold,
+                csv_text(&e.severity),
+                csv_text(&e.message),
+                e.webhook_status,
+                csv_text(&e.detail.to_string()),
+            ));
+        }
+        self.audit(
+            principal,
+            &principal.tenant_id,
+            "alerts.events.export",
+            "alert_events",
+            "",
+            json!({"count": events.len(), "rule_id": req.query("rule_id")}),
+        );
+        let (day, _) = utc_day_month();
+        let extra = format!(
+            "Content-Disposition: attachment; filename=\"alert-events-{day}.csv\"\r\n"
         );
         write_response_with(
             stream,

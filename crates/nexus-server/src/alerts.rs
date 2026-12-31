@@ -58,15 +58,9 @@ pub fn valid_webhook_url(url: &str) -> bool {
     host.is_some_and(|h| !h.is_empty() && !h.starts_with('.'))
 }
 
-/// 投递单条告警 JSON；返回 HTTP 状态码，`0` 表示未配置，`-1` 表示失败。
-pub fn post_webhook(url: &str, event: &AlertEvent) -> i64 {
-    if url.is_empty() {
-        return 0;
-    }
-    if !valid_webhook_url(url) {
-        return -1;
-    }
-    let payload = json!({
+/// 构造告警 Webhook JSON 载荷（M7 重试队列复用同一载荷）。
+pub fn alert_payload(event: &AlertEvent) -> Value {
+    json!({
         "type": "nexus.alert",
         "seq": event.seq,
         "ts_ms": event.ts_ms,
@@ -78,8 +72,26 @@ pub fn post_webhook(url: &str, event: &AlertEvent) -> i64 {
         "severity": event.severity,
         "message": event.message,
         "detail": event.detail,
-    });
-    post_json(url, &payload, "nexus.alert")
+    })
+}
+
+/// 投递单条告警 JSON；返回 HTTP 状态码，`0` 表示未配置，`-1` 表示失败。
+pub fn post_webhook(url: &str, event: &AlertEvent) -> i64 {
+    if url.is_empty() {
+        return 0;
+    }
+    if !valid_webhook_url(url) {
+        return -1;
+    }
+    post_payload(url, &alert_payload(event), "nexus.alert")
+}
+
+/// 直接投递已构造的 JSON 载荷（重试队列使用）。
+pub fn post_payload(url: &str, payload: &Value, event_header: &str) -> i64 {
+    if !valid_webhook_url(url) {
+        return -1;
+    }
+    post_json(url, payload, event_header)
 }
 
 /// 投递测试 Webhook；返回 HTTP 状态码，`-1` 表示失败。

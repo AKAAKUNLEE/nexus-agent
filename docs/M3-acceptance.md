@@ -92,3 +92,13 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 28 | `/metrics` 与 `/api/admin/health` 告警指标、`nexus-server doctor` 只读巡检 JSON 与 `0/1/2` 退出码、`deploy/` 部署样例 | 通过 | `tests/m6_alerts.rs::doctor_cli_json_report_and_exit_codes`、`deploy/README.md` |
 
 运维提示：`--alert-webhook http://127.0.0.1:9000/nexus-alert` 或管理后台「告警中心」按规则设置 Webhook（仅无凭据 `http://`）；`nexus-server doctor --db Data\nexus.db --json` 可接入 cron / systemd / Docker HEALTHCHECK；`deploy/` 提供容器、systemd 与 Windows 维护任务样例。
+
+## M7 告警可靠投递与合规导出（v0.8.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 29 | Schema v8：`alert_silences` / `alert_deliveries` 迁移幂等、静默窗口 CRUD、规则专属优先于全平台、失败投递队列幂等与指数退避 | 通过 | `migrate.rs`、`alert_ops_repo.rs::alert_silences_and_delivery_retry_queue` |
+| 30 | owner 独占静默/投递运维 API、失败 Webhook 入队与启动/显式补投、事件状态回填、`/metrics` 与 `/api/admin/health` 队列指标 | 通过 | `serve.rs::admin_alert_*`、`tests/m7_reliability.rs::m7_silence_windows_owner_rbac_metrics_and_audit`、`m7_failed_webhook_retry_queue_explicit_and_startup_recovery` |
+| 31 | 合规 CSV 导出（`audit/export` 与 `alerts/events/export`，UTF-8 BOM、公式注入转义、角色范围隔离）与 `doctor` 静默/队列巡检、管理后台「静默与投递」页 | 通过 | `tests/m7_reliability.rs::m7_compliance_csv_export_bom_scope_and_formula_escaping`、`m7_doctor_silences_and_delivery_queue_checks`、`apps/web/public/admin.html` |
+
+运维提示：通过 `POST /api/admin/alerts/silences` 设置维护窗口（规则专属优先），`GET /api/admin/alerts/deliveries` 查看待重试/已耗尽队列，必要时 `POST /api/admin/alerts/retry`（可选 `{"seq": N}`）重置退避并立即补投；合规导出使用 `GET /api/admin/audit/export` 与 `GET /api/admin/alerts/events/export`（UTF-8 BOM CSV，单次上限 50_000 条）。`doctor` 新增 `alert_silences` 与 `alert_deliveries` 检查，存在已耗尽投递时返回 warn。

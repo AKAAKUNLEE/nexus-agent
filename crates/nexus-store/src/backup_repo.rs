@@ -136,7 +136,7 @@ mod tests {
 
         let report = store.backup_to(&backup).unwrap();
         assert_eq!(report.integrity, "ok");
-        assert_eq!(report.schema_version, 7);
+        assert_eq!(report.schema_version, 8);
         assert!(report.pages > 0);
         assert!(!backup.with_extension("db-wal").exists());
 
@@ -151,7 +151,7 @@ mod tests {
         let target = Store::open(&restored).unwrap();
         let restore_report = target.restore_from(&backup).unwrap();
         assert_eq!(restore_report.integrity, "ok");
-        assert_eq!(restore_report.schema_version, 7);
+        assert_eq!(restore_report.schema_version, 8);
         let p = target.authenticate_token(&raw).unwrap().unwrap();
         assert_eq!(p.username, "owner");
         assert_eq!(p.tenant_id, tenant.id);

@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn tenant_user_token_lifecycle_and_task_claim() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.user_version().unwrap(), 7);
+        assert_eq!(store.user_version().unwrap(), 8);
         let t1 = store.create_tenant("Alpha", "pro").unwrap();
         let t2 = store.create_tenant("Beta", "free").unwrap();
         let owner = store.create_user(&t1.id, "owner", ROLE_OWNER).unwrap();

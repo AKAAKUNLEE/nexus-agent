@@ -1,7 +1,7 @@
 //! 健康巡检 CLI（M6-C）：`nexus-server doctor [--db PATH] [--config PATH] [--json]`。
 //!
 //! 只读检查数据库完整性、schema 版本、WAL 状态、过期令牌、欠费订阅、
-//! 待决审批、告警规则与模型配置；stdout 输出单行 JSON 报告，
+//! 待决审批、告警规则与事件、静默窗口与失败投递队列、模型配置；stdout 输出单行 JSON 报告，
 //! 退出码 `0`=正常、`1`=警告、`2`=错误，适合接入 cron / 计划任务与监控探针。
 
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::engine::EngineOptions;
 
-const EXPECTED_SCHEMA: i64 = 7;
+const EXPECTED_SCHEMA: i64 = 8;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -187,6 +187,46 @@ fn inspect(db: &Path, config: Option<&Path>) -> (&'static str, Vec<Check>) {
         name: "alerts",
         status: "info",
         message: format!("{rules} rule(s), {events} event(s)"),
+    });
+
+    let silences = count("SELECT COUNT(*) FROM alert_silences");
+    let active_silences: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM alert_silences WHERE enabled = 1 AND starts_ms <= ?1 AND ends_ms > ?1",
+            rusqlite::params![now],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    checks.push(Check {
+        name: "alert_silences",
+        status: "info",
+        message: format!("{silences} configured, {active_silences} active now"),
+    });
+
+    let deliveries_pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM alert_deliveries WHERE attempts < max_attempts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let deliveries_exhausted: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM alert_deliveries WHERE attempts >= max_attempts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    checks.push(Check {
+        name: "alert_deliveries",
+        status: if deliveries_exhausted > 0 {
+            "warn"
+        } else {
+            "ok"
+        },
+        message: format!(
+            "{deliveries_pending} pending retry, {deliveries_exhausted} exhausted"
+        ),
     });
     drop(conn);
 

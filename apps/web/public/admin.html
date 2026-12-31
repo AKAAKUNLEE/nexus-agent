@@ -63,7 +63,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
 <body>
 <div class="app">
   <aside class="sidebar">
-    <div class="brand">NexusAgent<small>云端管理后台 · M6</small></div>
+    <div class="brand">NexusAgent<small>云端管理后台 · M7</small></div>
     <button class="nav-item active" data-tab="overview">概览指标</button>
     <button class="nav-item" data-tab="subscriptions">订阅管理</button>
     <button class="nav-item" data-tab="billing">账单与配额</button>
@@ -72,6 +72,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
     <button class="nav-item" data-tab="audit">操作审计</button>
     <button class="nav-item" data-tab="requests">请求诊断</button>
     <button class="nav-item" data-tab="alerts">告警中心</button>
+    <button class="nav-item" data-tab="reliability">静默与投递</button>
     <div class="sidebar-foot">所有数据经 /api/admin/* 获取<br />令牌仅存于当前会话</div>
   </aside>
   <main class="main">
@@ -90,6 +91,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
       <section id="tab-audit" style="display:none"></section>
       <section id="tab-requests" style="display:none"></section>
       <section id="tab-alerts" style="display:none"></section>
+      <section id="tab-reliability" style="display:none"></section>
     </div>
   </main>
 </div>
@@ -119,6 +121,19 @@ async function api(path, method = "GET", body) {
   return data;
 }
 function statusTag(status) { return `<span class="tag ${esc(status)}">${esc(status)}</span>`; }
+async function downloadCsv(path, filename) {
+  const resp = await fetch(path, { headers: { Authorization: "Bearer " + token() } });
+  if (!resp.ok) {
+    const d = await resp.json().catch(() => ({}));
+    throw new Error(d.error || `HTTP ${resp.status}`);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+}
 function table(headers, rows) {
   return `<div class="scroll"><table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
@@ -350,11 +365,24 @@ async function renderAudit() {
           <option value="subscriptions.settle">subscriptions.settle</option>
         </select>
         <button class="primary" id="audit-load">查询</button>
+        <button id="audit-export">导出合规 CSV</button>
         <span class="muted">owner 可跨租户查看；admin 仅本租户。审计不记录明文令牌。</span>
       </div>
     </div>
     <div class="panel">${table(["序号", "时间", "操作者", "角色", "租户", "动作", "目标", "详情"], rows)}</div>`;
   $("#audit-load").onclick = () => refresh();
+  $("#audit-export").onclick = async () => {
+    try {
+      const q = new URLSearchParams({ limit: "50000" });
+      const act = $("#audit-action")?.value.trim();
+      if (act) q.set("action", act);
+      const tenant = $("#audit-tenant")?.value.trim();
+      if (tenant) q.set("tenant_id", tenant);
+      await downloadCsv("/api/admin/audit/export?" + q, "admin-audit.csv");
+      notice("审计 CSV 已导出（UTF-8 BOM）", "ok");
+      refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
 }
 
 async function renderRequests() {
@@ -432,6 +460,7 @@ async function renderAlerts() {
         <button class="primary" id="al-save">保存规则</button>
         <button id="al-evaluate">立即评估</button>
         <button id="al-test">测试 Webhook</button>
+        <button id="al-events-export">导出事件 CSV</button>
       </div>
       <p class="muted">Webhook 仅支持无凭据 http:// 地址（启动 --alert-webhook 或规则 webhook_url）；60s 节流自动评估，按规则冷却去重。</p>
     </div>
@@ -471,7 +500,7 @@ async function renderAlerts() {
   $("#al-evaluate").onclick = async () => {
     try {
       const r = await api("/api/admin/alerts/evaluate", "POST", {});
-      notice(`评估完成：新触发 ${r.triggered} 条`, "ok"); await refresh();
+      notice(`评估完成：新触发 ${r.triggered} 条，静默 ${r.silenced} 条`, "ok"); await refresh();
     } catch (e) { notice(e.message, "err"); }
   };
   $("#al-test").onclick = async () => {
@@ -480,6 +509,77 @@ async function renderAlerts() {
       notice(`测试 Webhook：HTTP ${r.status}`, "ok");
     } catch (e) { notice(e.message, "err"); }
   };
+  $("#al-events-export").onclick = async () => {
+    try { await downloadCsv("/api/admin/alerts/events/export?limit=50000", "alert-events.csv"); notice("告警事件 CSV 已导出", "ok"); }
+    catch (e) { notice(e.message, "err"); }
+  };
+}
+
+async function renderReliability() {
+  const [silences, deliveries] = await Promise.all([
+    api("/api/admin/alerts/silences"),
+    api("/api/admin/alerts/deliveries?limit=100"),
+  ]);
+  const sRows = (silences.silences || []).map((s) => `<tr>
+    <td><code>${esc(s.id)}</code></td><td>${esc(s.name)}</td>
+    <td>${esc(s.rule_id || "全平台")}</td><td>${ts(s.starts_ms)}</td><td>${ts(s.ends_ms)}</td>
+    <td>${esc(s.reason || "-")}</td><td>${s.enabled ? "启用" : "停用"}</td>
+    <td><button class="mini danger" data-del-silence="${esc(s.id)}">删除</button></td>
+  </tr>`).join("");
+  const dRows = (deliveries.deliveries || []).map((d) => `<tr>
+    <td>${d.seq}</td><td>${d.event_seq}</td><td>${esc(d.url)}</td>
+    <td>${d.attempts} / ${d.max_attempts}</td><td>${ts(d.next_try_ms)}</td>
+    <td>${esc(d.last_status)}</td><td>${esc(d.last_error || "-")}</td>
+    <td><button class="mini" data-retry-seq="${d.seq}">立即补投</button></td>
+  </tr>`).join("");
+  const now = Date.now();
+  $("#tab-reliability").innerHTML = `
+    <div class="panel"><h2>维护静默窗口（仅 owner）</h2>
+      <div class="row">
+        <input id="sil-id" placeholder="窗口 ID" style="width:150px" />
+        <input id="sil-name" placeholder="窗口名称" style="width:160px" />
+        <input id="sil-rule" placeholder="规则 ID（留空=全平台）" style="width:200px" />
+        <input id="sil-start" type="number" value="${now - 60000}" style="width:160px" title="开始时间（Unix ms）" />
+        <input id="sil-end" type="number" value="${now + 3600000}" style="width:160px" title="结束时间（Unix ms）" />
+        <input id="sil-reason" placeholder="原因" style="width:160px" />
+        <label class="muted"><input id="sil-enabled" type="checkbox" checked /> 启用</label>
+        <button class="primary" id="sil-save">保存窗口</button>
+      </div>
+      <p class="muted">生效条件 starts_ms &lt;= now &lt; ends_ms；规则专属优先于全平台。命中静默的告警不写事件账本。</p>
+    </div>
+    <div class="panel"><h2>静默窗口列表（${silences.count ?? 0}）</h2>${table(
+      ["ID", "名称", "规则", "开始", "结束", "原因", "状态", "操作"], sRows)}</div>
+    <div class="panel"><h2>失败 Webhook 投递队列（待重试 ${deliveries.stats?.pending ?? 0}，已耗尽 ${deliveries.stats?.exhausted ?? 0}）</h2>
+      <div class="row">
+        <button class="primary" id="dl-retry-all">补投到期队列</button>
+        <span class="muted">失败投递按 30s 起始指数退避自动补投，最多 5 次；服务启动与请求入口也会补投。</span>
+      </div>
+      ${table(["Seq", "事件", "URL", "次数", "下次重试", "状态", "错误", "操作"], dRows)}</div>`;
+  $("#sil-save").onclick = async () => {
+    try {
+      await api("/api/admin/alerts/silences", "POST", {
+        id: $("#sil-id").value.trim(), name: $("#sil-name").value.trim(),
+        rule_id: $("#sil-rule").value.trim(),
+        starts_ms: Number($("#sil-start").value), ends_ms: Number($("#sil-end").value),
+        reason: $("#sil-reason").value.trim(), enabled: $("#sil-enabled").checked,
+      });
+      notice("静默窗口已保存", "ok"); await refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
+  $("#tab-reliability").querySelectorAll("[data-del-silence]").forEach((b) => {
+    b.onclick = async () => {
+      try { await api("/api/admin/alerts/silences/delete", "POST", { id: b.dataset.delSilence }); notice("静默窗口已删除", "ok"); await refresh(); }
+      catch (e) { notice(e.message, "err"); }
+    };
+  });
+  const retry = async (body) => {
+    try { const r = await api("/api/admin/alerts/retry", "POST", body); notice(`补投完成：处理 ${r.processed} 条`, "ok"); await refresh(); }
+    catch (e) { notice(e.message, "err"); }
+  };
+  $("#dl-retry-all").onclick = () => retry({});
+  $("#tab-reliability").querySelectorAll("[data-retry-seq]").forEach((b) => {
+    b.onclick = () => retry({ seq: Number(b.dataset.retrySeq) });
+  });
 }
 
 const RENDER = {
@@ -491,6 +591,7 @@ const RENDER = {
   audit: renderAudit,
   requests: renderRequests,
   alerts: renderAlerts,
+  reliability: renderReliability,
 };
 async function refresh() {
   notice("");

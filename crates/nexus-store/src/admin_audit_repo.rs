@@ -68,7 +68,27 @@ impl Store {
         before_seq: Option<i64>,
         limit: i64,
     ) -> Result<Vec<AdminAuditEntry>> {
-        let limit = limit.clamp(1, 500);
+        self.query_admin_audit_impl(tenant_id, action, before_seq, limit.clamp(1, 500))
+    }
+
+    /// 合规导出：单次最多 50_000 条，按 seq 倒序（调用方须确保 owner 或本租户范围）。
+    pub fn export_admin_audit(
+        &self,
+        tenant_id: Option<&str>,
+        action: Option<&str>,
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<AdminAuditEntry>> {
+        self.query_admin_audit_impl(tenant_id, action, before_seq, limit.clamp(1, 50_000))
+    }
+
+    fn query_admin_audit_impl(
+        &self,
+        tenant_id: Option<&str>,
+        action: Option<&str>,
+        before_seq: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<AdminAuditEntry>> {
         self.with_conn(|c| {
             let mut stmt = c.prepare(
                 "SELECT seq, ts_ms, actor_user_id, actor_username, actor_role, tenant_id,
