@@ -36,4 +36,17 @@
 | 9 | 任务提交/任务包导入配额门禁（超限 402）、完成后自动记账 | 通过 | `tests/multi_tenant.rs::quota_gate_and_billing_ledger` |
 | 10 | `/api/admin/billing` 账本明细与配额视图，角色/period 校验 | 通过 | 同上 |
 
-运行方式与边界：配额检查在任务提交时按「已入账用量」判定；任务级 token/费用上限仍由 `Runtime` 的预算门禁在执行中强制。尚未实现：在线支付、发票导出、席位单价策略与 Web 管理后台。
+运行方式与边界：配额检查在任务提交时按「已入账用量」判定；任务级 token/费用上限仍由 `Runtime` 的预算门禁在执行中强制。尚未实现：在线支付、发票导出与席位单价策略。
+
+## M3-C 订阅生命周期、转化指标与管理后台
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 11 | Schema v5 迁移幂等、旧库平滑升级、无订阅行租户按 `tenants.plan` 合成 | 通过 | `migrate.rs`、`subscription_repo.rs`、`tests/store.rs`（SCHEMA_VERSION=5） |
+| 12 | 订阅状态机、`past_due`/`canceled` 自动降级 `free` 配额、续费周期顺延与计数 | 通过 | `subscription_repo.rs::subscription_lifecycle_events_and_metrics`、`tests/subscription_admin.rs` |
+| 13 | owner/admin 权限边界、跨租户账单/事件与平台指标 403、事件时间线 | 通过 | `tests/subscription_admin.rs::subscription_lifecycle_quota_downgrade_and_metrics` |
+| 14 | 零构建单页管理后台（指标/订阅/账单/事件/租户令牌） | 通过 | `apps/web/public/admin.html`、`GET /admin` 静态壳与 `/api/admin/*` 集成测试 |
+
+访问管理后台：`nexus-server --cloud --multi-tenant --web-dir ..\apps\web\dist` 启动后浏览器打开 `http://<host>:17626/admin`，粘贴 owner/admin 令牌（首次启动 stderr 的一次性 `nt_...` 引导令牌）即可查看指标与操作订阅。owner 可管理全平台，普通 admin 仅本租户；`/api/admin/metrics` 仅 owner 可见。
+
+M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/admin/metrics` 与 `/api/admin/events` 达成；尚未实现在线支付、发票导出与 TLS 反向代理。

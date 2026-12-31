@@ -20,7 +20,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nexus_protocol::{Event, PROTOCOL_VERSION, TaskBundle, TaskCard, bundle_fingerprint, validate};
 use nexus_runtime::{ApprovalDecision, ApprovalDecisionSink, Runtime};
-use nexus_store::{AuthPrincipal, Store, ROLE_OWNER, utc_day_month};
+use nexus_store::{
+    AuthPrincipal, DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED,
+    EVENT_RENEWED, EVENT_TRIAL_STARTED, ROLE_OWNER, Store, SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE,
+    SUB_TRIAL, Subscription, default_price_micros, utc_day_month, valid_status,
+};
 use serde_json::{Value, json};
 
 use crate::cli::status_json;
@@ -124,6 +128,15 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
             .map_err(|e| e.to_string())?;
         let (_, bootstrap) = store
             .issue_token(&owner.id, "bootstrap")
+            .map_err(|e| e.to_string())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut sub = Subscription::synthetic(&tenant.id, "pro", now);
+        sub.status = SUB_ACTIVE.into();
+        store
+            .save_subscription(&sub, EVENT_ACTIVATED, "", "bootstrap")
             .map_err(|e| e.to_string())?;
         eprintln!(
             "[{}] multi-tenant bootstrap: tenant={} user=admin token={bootstrap}",
@@ -456,9 +469,17 @@ impl Server {
             == Some(principal.tenant_id.as_str()))
     }
 
-    /// M3-B：检查租户套餐配额（日任务数、月 token、月费用）；返回超限原因或 `None`。
+    /// M3-B/C：检查租户当前生效套餐配额（日任务数、月 token、月费用）；返回超限原因或 `None`。
+    /// 订阅处于 `past_due` / `canceled` 时自动降级到 `free` 配额。
     fn quota_exceeded(&self, principal: &AuthPrincipal) -> Result<Option<String>, String> {
-        let quota = self.store.get_quota(&principal.plan).map_err(|e| e.to_string())?;
+        let plan = if self.multi_tenant {
+            self.store
+                .effective_plan(&principal.tenant_id)
+                .map_err(|e| e.to_string())?
+        } else {
+            principal.plan.clone()
+        };
+        let quota = self.store.get_quota(&plan).map_err(|e| e.to_string())?;
         let (day, month) = utc_day_month();
         let today = self
             .store
@@ -506,6 +527,10 @@ impl Server {
                 &json!({"ok": true, "kernel_alive": true, "service": self.service}),
             );
         }
+        // 管理后台静态壳免鉴权（页面本身不含数据，所有 /api/admin/* 仍需 Bearer token）
+        if (req.path == "/admin" || req.path == "/admin/") && self.web_dir.is_some() {
+            return self.handle_static(&mut stream, &req);
+        }
         let principal = match self.principal(&req) {
             Ok(Some(p)) => p,
             Ok(None) => return json_error(&mut stream, 401, "missing or invalid bearer token"),
@@ -528,8 +553,12 @@ impl Server {
             return json_error(stream, 404, "web assets not configured (--web-dir)");
         };
         let rel = req.path.trim_start_matches('/');
-        let candidate = if rel.is_empty() {
-            root.join("index.html")
+        let candidate = if rel.is_empty() || rel == "admin" || rel == "admin/" {
+            root.join(if rel.starts_with("admin") {
+                "admin.html"
+            } else {
+                "index.html"
+            })
         } else {
             root.join(rel)
         };
@@ -742,6 +771,53 @@ impl Server {
                 }
             }
             ("GET", "/api/admin/billing") => self.admin_billing(stream, req, principal),
+            // ---------- M3-C 订阅生命周期与转化指标 ----------
+            ("GET", "/api/admin/subscriptions") => {
+                match self.admin_scope_tenant(req, principal) {
+                    Ok(None) => match store.list_subscriptions() {
+                        Ok(rows) => write_json(stream, 200, &json!({"subscriptions": rows})),
+                        Err(e) => json_error(stream, 500, &e.to_string()),
+                    },
+                    Ok(Some(tenant_id)) => match store.get_subscription(tenant_id) {
+                        Ok(sub) => write_json(stream, 200, &json!({"subscription": sub})),
+                        Err(e) => json_error(stream, 404, &e.to_string()),
+                    },
+                    Err(msg) => json_error(stream, 403, msg),
+                }
+            }
+            ("POST", "/api/admin/subscriptions") => self.admin_save_subscription(stream, req, principal),
+            ("POST", "/api/admin/subscriptions/renew") => self.admin_renew_subscription(stream, req, principal),
+            ("POST", "/api/admin/subscriptions/cancel") => self.admin_cancel_subscription(stream, req, principal),
+            ("POST", "/api/admin/subscriptions/mark-past-due") => {
+                self.admin_mark_past_due(stream, req, principal)
+            }
+            ("GET", "/api/admin/metrics") => {
+                if principal.role != ROLE_OWNER {
+                    return json_error(stream, 403, "owner role required for platform metrics");
+                }
+                match store.metrics_snapshot() {
+                    Ok(value) => write_json(
+                        stream,
+                        200,
+                        &serde_json::to_value(value).unwrap_or_default(),
+                    ),
+                    Err(e) => json_error(stream, 500, &e.to_string()),
+                }
+            }
+            ("GET", "/api/admin/events") => match self.admin_scope_tenant(req, principal) {
+                Ok(tenant_id) => {
+                    let limit = req
+                        .query("limit")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .unwrap_or(100)
+                        .clamp(1, 500);
+                    match store.billing_events(tenant_id, limit) {
+                        Ok(rows) => write_json(stream, 200, &json!({"events": rows})),
+                        Err(e) => json_error(stream, 500, &e.to_string()),
+                    }
+                }
+                Err(msg) => json_error(stream, 403, msg),
+            },
             _ => json_error(stream, 404, "unknown endpoint"),
         }
     }
@@ -880,7 +956,13 @@ impl Server {
             Ok(t) => t,
             Err(e) => return json_error(stream, 400, &e.to_string()),
         };
-        let owner = match store.create_user(&tenant.id, "admin", ROLE_OWNER) {
+        // users.username 全局唯一：已有同名 admin 时按租户短码生成唯一 owner 名
+        let owner_name = match store.list_users(None) {
+            Ok(users) if !users.iter().any(|u| u.username == "admin") => "admin".to_owned(),
+            Ok(_) => format!("admin-{}", &tenant.id[..tenant.id.len().min(8)]),
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let owner = match store.create_user(&tenant.id, &owner_name, ROLE_OWNER) {
             Ok(u) => u,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
@@ -888,10 +970,25 @@ impl Server {
             Ok(v) => v,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut sub = Subscription::synthetic(&tenant.id, plan, now);
+        let event = if plan == "free" {
+            EVENT_TRIAL_STARTED
+        } else {
+            sub.status = SUB_ACTIVE.into();
+            EVENT_ACTIVATED
+        };
+        if let Err(e) = store.save_subscription(&sub, event, "", "tenant created") {
+            return json_error(stream, 500, &e.to_string());
+        }
+        sub.updated_ms = now;
         write_json(
             stream,
             201,
-            &json!({"tenant": tenant, "owner": owner, "token": raw}),
+            &json!({"tenant": tenant, "owner": owner, "token": raw, "subscription": sub}),
         )
     }
 
@@ -977,6 +1074,252 @@ impl Server {
         }
     }
 
+    /// 解析 `?tenant_id=`：owner 可跨租户或省略（全平台），admin 仅限本租户。
+    fn admin_scope_tenant<'a>(
+        &self,
+        req: &'a Request,
+        principal: &'a AuthPrincipal,
+    ) -> Result<Option<&'a str>, &'static str> {
+        let Some(tenant_id) = req.query("tenant_id") else {
+            return Ok(if principal.role == ROLE_OWNER {
+                None
+            } else {
+                Some(principal.tenant_id.as_str())
+            });
+        };
+        if principal.role != ROLE_OWNER && tenant_id != principal.tenant_id {
+            return Err("cross-tenant admin access denied");
+        }
+        Ok(Some(tenant_id))
+    }
+
+    fn admin_body_tenant<'a>(
+        &self,
+        body: &'a Value,
+        principal: &'a AuthPrincipal,
+    ) -> Result<&'a str, &'static str> {
+        let tenant_id = body
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&principal.tenant_id);
+        if principal.role != ROLE_OWNER && tenant_id != principal.tenant_id {
+            return Err("cross-tenant admin access denied");
+        }
+        Ok(tenant_id)
+    }
+
+    fn admin_json_body(stream: &mut TcpStream, req: &Request) -> Option<Value> {
+        match serde_json::from_slice(&req.body) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                let _ = json_error(stream, 400, "invalid json");
+                None
+            }
+        }
+    }
+
+    /// M3-C：创建/调整租户订阅并写入账单事件。
+    fn admin_save_subscription(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let Some(body) = Self::admin_json_body(stream, req) else {
+            return Ok(());
+        };
+        let tenant_id = match self.admin_body_tenant(&body, principal) {
+            Ok(t) => t,
+            Err(msg) => return json_error(stream, 403, msg),
+        };
+        let store = self.store.as_ref();
+        if store.get_tenant(tenant_id).map_err(|e| e.to_string()).is_err() {
+            return json_error(stream, 404, "tenant not found");
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let old = match store.get_subscription(tenant_id) {
+            Ok(s) => s,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let plan = body.get("plan").and_then(Value::as_str).unwrap_or(&old.plan);
+        if !matches!(plan, "free" | "pro" | "enterprise") {
+            return json_error(stream, 400, "invalid plan");
+        }
+        let status = body
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(&old.status);
+        if !valid_status(status) {
+            return json_error(stream, 400, "invalid subscription status");
+        }
+        let days = body
+            .get("days")
+            .and_then(Value::as_i64)
+            .unwrap_or(30)
+            .clamp(1, 3650);
+        let price = body
+            .get("price_micros_per_month")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| default_price_micros(plan))
+            .max(0);
+        let mut sub = Subscription {
+            tenant_id: tenant_id.into(),
+            plan: plan.into(),
+            status: status.into(),
+            price_micros_per_month: price,
+            started_ms: old.started_ms,
+            current_period_start_ms: now,
+            current_period_end_ms: now + days * DAY_MS,
+            cancel_at_period_end: body
+                .get("cancel_at_period_end")
+                .and_then(Value::as_bool)
+                .unwrap_or(old.cancel_at_period_end),
+            renewed_count: old.renewed_count,
+            updated_ms: now,
+        };
+        if old.started_ms == 0 {
+            sub.started_ms = now;
+        }
+        let event = body
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or(match status {
+                SUB_PAST_DUE => EVENT_PAST_DUE,
+                SUB_CANCELED => EVENT_CANCELED,
+                SUB_ACTIVE if old.status == SUB_TRIAL => EVENT_ACTIVATED,
+                SUB_TRIAL => EVENT_TRIAL_STARTED,
+                _ => EVENT_PLAN_CHANGED,
+            })
+            .to_owned();
+        let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
+        match store.save_subscription(&sub, &event, &old.plan, detail) {
+            Ok(()) => write_json(stream, 200, &json!({"subscription": sub, "event": event})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    /// M3-C：续费，周期从当前期末（过期则从当前时间）顺延并递增 `renewed_count`。
+    fn admin_renew_subscription(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let Some(body) = Self::admin_json_body(stream, req) else {
+            return Ok(());
+        };
+        let tenant_id = match self.admin_body_tenant(&body, principal) {
+            Ok(t) => t,
+            Err(msg) => return json_error(stream, 403, msg),
+        };
+        let store = self.store.as_ref();
+        let old = match store.get_subscription(tenant_id) {
+            Ok(s) => s,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        if old.status == SUB_CANCELED && !old.cancel_at_period_end {
+            return json_error(stream, 400, "subscription canceled");
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let days = body
+            .get("days")
+            .and_then(Value::as_i64)
+            .unwrap_or(30)
+            .clamp(1, 3650);
+        let base = old.current_period_end_ms.max(now);
+        let mut sub = old.clone();
+        sub.status = SUB_ACTIVE.into();
+        sub.cancel_at_period_end = false;
+        sub.current_period_start_ms = now;
+        sub.current_period_end_ms = base + days * DAY_MS;
+        sub.renewed_count += 1;
+        sub.updated_ms = now;
+        let detail = body.get("detail").and_then(Value::as_str).unwrap_or("manual");
+        match store.save_subscription(&sub, EVENT_RENEWED, &old.plan, detail) {
+            Ok(()) => write_json(stream, 200, &json!({"subscription": sub})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    /// M3-C：取消订阅；`immediately=true` 立即降级到 free，否则期末生效。
+    fn admin_cancel_subscription(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let Some(body) = Self::admin_json_body(stream, req) else {
+            return Ok(());
+        };
+        let tenant_id = match self.admin_body_tenant(&body, principal) {
+            Ok(t) => t,
+            Err(msg) => return json_error(stream, 403, msg),
+        };
+        let store = self.store.as_ref();
+        let old = match store.get_subscription(tenant_id) {
+            Ok(s) => s,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let immediately = body.get("immediately").and_then(Value::as_bool).unwrap_or(false);
+        let mut sub = old.clone();
+        sub.updated_ms = now;
+        sub.cancel_at_period_end = !immediately;
+        let event = if immediately {
+            sub.status = SUB_CANCELED.into();
+            EVENT_CANCELED
+        } else {
+            "cancel_scheduled"
+        };
+        let detail = body.get("detail").and_then(Value::as_str).unwrap_or("");
+        match store.save_subscription(&sub, event, &old.plan, detail) {
+            Ok(()) => write_json(stream, 200, &json!({"subscription": sub, "event": event})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    /// M3-C：标记欠费，配额立即降级到 free 但保留订阅档位供补缴恢复。
+    fn admin_mark_past_due(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let Some(body) = Self::admin_json_body(stream, req) else {
+            return Ok(());
+        };
+        let tenant_id = match self.admin_body_tenant(&body, principal) {
+            Ok(t) => t,
+            Err(msg) => return json_error(stream, 403, msg),
+        };
+        let store = self.store.as_ref();
+        let old = match store.get_subscription(tenant_id) {
+            Ok(s) => s,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut sub = old.clone();
+        sub.status = SUB_PAST_DUE.into();
+        sub.updated_ms = now;
+        let detail = body.get("detail").and_then(Value::as_str).unwrap_or("payment failed");
+        match store.save_subscription(&sub, EVENT_PAST_DUE, &old.plan, detail) {
+            Ok(()) => write_json(stream, 200, &json!({"subscription": sub})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
     /// M3-B 账单与配额使用率：`?period=YYYY-MM`（默认当月）。
     fn admin_billing(
         &self,
@@ -989,20 +1332,33 @@ impl Server {
         if period.len() != 7 || period.as_bytes()[4] != b'-' {
             return json_error(stream, 400, "period must be YYYY-MM");
         }
+        let tenant_id = match self.admin_scope_tenant(req, principal) {
+            Ok(Some(t)) => t.to_owned(),
+            Ok(None) => principal.tenant_id.clone(),
+            Err(msg) => return json_error(stream, 403, msg),
+        };
         let store = self.store.as_ref();
-        let quota = match store.get_quota(&principal.plan) {
+        let effective_plan = if self.multi_tenant {
+            match store.effective_plan(&tenant_id) {
+                Ok(p) => p,
+                Err(e) => return json_error(stream, 500, &e.to_string()),
+            }
+        } else {
+            principal.plan.clone()
+        };
+        let quota = match store.get_quota(&effective_plan) {
             Ok(q) => q,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
-        let today = match store.usage_window(&principal.tenant_id, &day) {
+        let today = match store.usage_window(&tenant_id, &day) {
             Ok(v) => v,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
-        let selected = match store.usage_window(&principal.tenant_id, period) {
+        let selected = match store.usage_window(&tenant_id, period) {
             Ok(v) => v,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
-        let entries = match store.usage_entries(&principal.tenant_id, period, 1000) {
+        let entries = match store.usage_entries(&tenant_id, period, 1000) {
             Ok(v) => v,
             Err(e) => return json_error(stream, 500, &e.to_string()),
         };
@@ -1011,8 +1367,9 @@ impl Server {
             200,
             &json!({
                 "scope": "tenant",
-                "tenant_id": principal.tenant_id,
+                "tenant_id": tenant_id,
                 "plan": principal.plan,
+                "effective_plan": effective_plan,
                 "period": period,
                 "quota": quota,
                 "today": today,

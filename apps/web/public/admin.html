@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>NexusAgent 云端管理后台</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0f1115; --panel: #181b22; --panel-2: #20242d; --border: #2c313d;
+  --text: #e6e9ef; --muted: #8b95a6; --accent: #4f8cff; --green: #37c98b;
+  --red: #f26b6b; --amber: #f0b449;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.5 "Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
+.app { display: flex; min-height: 100vh; }
+.sidebar { width: 190px; flex: none; background: var(--panel); border-right: 1px solid var(--border); padding: 16px 10px; display: flex; flex-direction: column; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; color: var(--accent); padding: 4px 8px 18px; }
+.brand small { display: block; font-size: 10px; color: var(--muted); font-weight: 400; }
+.nav-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); cursor: pointer; font: inherit; text-align: left; }
+.nav-item:hover { background: var(--panel-2); color: var(--text); }
+.nav-item.active { background: #24314a; color: #cfe0ff; }
+.sidebar-foot { margin-top: auto; padding: 8px; color: var(--muted); font-size: 11px; }
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar { min-height: 56px; background: var(--panel); border-bottom: 1px solid var(--border); padding: 10px 20px; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.topbar-title { font-size: 15px; font-weight: 600; margin-right: auto; }
+input, select, button { font: inherit; }
+input, select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; }
+input:focus, select:focus { outline: 1px solid var(--accent); }
+button { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 11px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--red); }
+button.mini { padding: 3px 8px; font-size: 11px; }
+.content { padding: 18px 20px 40px; }
+.banner { margin-bottom: 14px; padding: 9px 12px; border-radius: 6px; border: 1px solid #6b5426; background: #332a17; color: #f8d99b; }
+.banner.err { border-color: #71353a; background: #3a1d20; color: #ffc5c5; }
+.banner.ok { border-color: #2c644b; background: #163328; color: #b5f0d5; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 18px; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; }
+.card .label { color: var(--muted); font-size: 12px; }
+.card .value { font-size: 24px; font-weight: 700; margin-top: 4px; }
+.card .sub { color: var(--muted); font-size: 11px; margin-top: 4px; }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-bottom: 16px; }
+.panel h2 { font-size: 14px; margin: 0 0 10px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.row + .row { margin-top: 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+tr:hover td { background: var(--panel-2); }
+.scroll { overflow-x: auto; }
+.tag { display: inline-block; border-radius: 10px; padding: 1px 8px; font-size: 11px; background: var(--panel-2); color: var(--muted); }
+.tag.active { background: #163328; color: var(--green); }
+.tag.trial { background: #24314a; color: #9bc2ff; }
+.tag.past_due { background: #332a17; color: var(--amber); }
+.tag.canceled { background: #3a1d20; color: var(--red); }
+.muted { color: var(--muted); }
+pre { margin: 0; color: var(--green); font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">NexusAgent<small>云端管理后台 · M3-C</small></div>
+    <button class="nav-item active" data-tab="overview">概览指标</button>
+    <button class="nav-item" data-tab="subscriptions">订阅管理</button>
+    <button class="nav-item" data-tab="billing">账单与配额</button>
+    <button class="nav-item" data-tab="events">事件时间线</button>
+    <button class="nav-item" data-tab="tenants">租户与令牌</button>
+    <div class="sidebar-foot">所有数据经 /api/admin/* 获取<br />令牌仅存于当前会话</div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-title" id="title">概览指标</div>
+      <input id="token" type="password" placeholder="Bearer 令牌（nt_...，owner 可看全平台）" style="width:340px" />
+      <button class="primary" id="connect">连接并刷新</button>
+    </header>
+    <div class="content">
+      <div id="notice" class="banner" style="display:none"></div>
+      <section id="tab-overview"></section>
+      <section id="tab-subscriptions" style="display:none"></section>
+      <section id="tab-billing" style="display:none"></section>
+      <section id="tab-events" style="display:none"></section>
+      <section id="tab-tenants" style="display:none"></section>
+    </div>
+  </main>
+</div>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const money = (micros) => (Number(micros || 0) / 1e6).toFixed(2);
+const ts = (ms) => ms ? new Date(ms).toLocaleString("zh-CN") : "-";
+let tab = "overview";
+let tenants = [];
+
+function notice(msg, kind = "") {
+  const el = $("#notice");
+  el.textContent = msg;
+  el.className = "banner " + kind;
+  el.style.display = msg ? "block" : "none";
+}
+function token() { return ($("#token").value || "").trim(); }
+async function api(path, method = "GET", body) {
+  const resp = await fetch(path, {
+    method,
+    headers: { Authorization: "Bearer " + token(), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+function statusTag(status) { return `<span class="tag ${esc(status)}">${esc(status)}</span>`; }
+function table(headers, rows) {
+  return `<div class="scroll"><table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+async function loadTenants() {
+  const d = await api("/api/admin/tenants");
+  tenants = d.tenants || [];
+}
+
+async function renderOverview() {
+  const m = await api("/api/admin/metrics");
+  const cards = [
+    ["租户总数", m.tenants_total, `试用 ${m.trial} · 活跃 ${m.active}`],
+    ["付费租户", m.paid_tenants, `欠费 ${m.past_due} · 已取消 ${m.canceled}`],
+    ["付费转化率", (m.conversion_rate_permille / 10).toFixed(1) + "%", "千分比精度"],
+    ["月度经常性收入 MRR", money(m.mrr_micros), "计费单位/月"],
+    ["续费次数", m.renewals, `累计账单事件 ${m.events_total}`],
+    ["流失率", (m.churn_rate_permille / 10).toFixed(1) + "%", `取消事件 ${m.cancellations}`],
+  ];
+  $("#tab-overview").innerHTML = `<div class="grid">${cards.map(([l, v, s]) =>
+    `<div class="card"><div class="label">${l}</div><div class="value">${esc(v)}</div><div class="sub">${esc(s)}</div></div>`).join("")}</div>` +
+    `<div class="panel"><h2>指标口径</h2><p class="muted">付费租户 = status=active 且月价 &gt; 0；MRR 为活跃付费订阅月价之和；转化率 = 付费租户 / 租户总数；流失率 = 取消事件数 / (租户总数 + 取消事件数)。订阅欠费或取消时，配额自动降级为 free。</p></div>`;
+}
+
+async function renderSubscriptions() {
+  const d = await api("/api/admin/subscriptions");
+  const subs = d.subscriptions || (d.subscription ? [d.subscription] : []);
+  const options = tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.id)})</option>`).join("");
+  const rows = subs.map((s) => `<tr>
+    <td>${esc(s.tenant_id)}</td><td>${esc(s.plan)}</td><td>${statusTag(s.status)}</td>
+    <td>${money(s.price_micros_per_month)}</td><td>${ts(s.current_period_end_ms)}</td>
+    <td>${s.renewed_count}</td><td>${s.cancel_at_period_end ? "期末取消" : "-"}</td>
+    <td>
+      <button class="mini" data-act="renew" data-tenant="${esc(s.tenant_id)}">续费</button>
+      <button class="mini" data-act="activate" data-tenant="${esc(s.tenant_id)}">激活</button>
+      <button class="mini" data-act="past_due" data-tenant="${esc(s.tenant_id)}">欠费</button>
+      <button class="mini" data-act="cancel_end" data-tenant="${esc(s.tenant_id)}">期末取消</button>
+      <button class="mini danger" data-act="cancel_now" data-tenant="${esc(s.tenant_id)}">立即取消</button>
+    </td></tr>`).join("");
+  $("#tab-subscriptions").innerHTML = `
+    <div class="panel"><h2>调整 / 新建订阅</h2>
+      <div class="row">
+        <select id="sub-tenant">${options}</select>
+        <select id="sub-plan"><option value="free">free</option><option value="pro" selected>pro</option><option value="enterprise">enterprise</option></select>
+        <select id="sub-status"><option value="trial">trial</option><option value="active" selected>active</option><option value="past_due">past_due</option><option value="canceled">canceled</option></select>
+        <input id="sub-days" type="number" value="30" style="width:80px" title="周期天数" />
+        <input id="sub-price" type="number" placeholder="月价(micro)，留空用默认" style="width:210px" />
+        <button class="primary" id="sub-save">保存订阅</button>
+      </div>
+    </div>
+    <div class="panel"><h2>订阅列表</h2>${table(
+      ["租户", "套餐", "状态", "月价", "当前期末", "续费次数", "取消标记", "操作"], rows)}</div>`;
+  $("#sub-save").onclick = async () => {
+    try {
+      const body = {
+        tenant_id: $("#sub-tenant").value,
+        plan: $("#sub-plan").value,
+        status: $("#sub-status").value,
+        days: Number($("#sub-days").value || 30),
+      };
+      const price = $("#sub-price").value.trim();
+      if (price) body.price_micros_per_month = Number(price);
+      await api("/api/admin/subscriptions", "POST", body);
+      notice("订阅已保存并记录事件", "ok");
+      await refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
+  $("#tab-subscriptions").querySelectorAll("[data-act]").forEach((btn) => {
+    btn.onclick = async () => {
+      const act = btn.dataset.act, tenant_id = btn.dataset.tenant;
+      try {
+        if (act === "renew") await api("/api/admin/subscriptions/renew", "POST", { tenant_id });
+        else if (act === "activate") await api("/api/admin/subscriptions", "POST", { tenant_id, status: "active" });
+        else if (act === "past_due") await api("/api/admin/subscriptions/mark-past-due", "POST", { tenant_id });
+        else if (act === "cancel_end") await api("/api/admin/subscriptions/cancel", "POST", { tenant_id, immediately: false });
+        else if (act === "cancel_now") await api("/api/admin/subscriptions/cancel", "POST", { tenant_id, immediately: true });
+        notice(`${tenant_id} · ${act} 已生效`, "ok");
+        await refresh();
+      } catch (e) { notice(e.message, "err"); }
+    };
+  });
+}
+
+async function renderBilling() {
+  const opts = tenants.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.id)})</option>`).join("");
+  const d = await api("/api/admin/billing");
+  const rows = (d.entries || []).map((e) => `<tr><td>${esc(e.day)}</td><td>${esc(e.task_code)}</td><td>${e.tokens_in}</td><td>${e.tokens_out}</td><td>${money(e.cost_micros)}</td></tr>`).join("");
+  $("#tab-billing").innerHTML = `
+    <div class="panel"><h2>账单与配额</h2>
+      <div class="row">
+        <select id="bill-tenant">${opts}</select>
+        <input id="bill-period" value="${esc(d.period || "")}" placeholder="YYYY-MM" style="width:120px" />
+        <button class="primary" id="bill-load">查询</button>
+      </div>
+      <div class="row" style="margin-top:14px">
+        <span class="tag">套餐 ${esc(d.plan)}</span>
+        <span class="tag">生效 ${esc(d.effective_plan || d.plan)}</span>
+        <span class="tag">日任务 ${d.today?.tasks ?? 0} / ${d.quota?.max_tasks_per_day ?? "-"}</span>
+        <span class="tag">月 token ${(d.month?.tokens_in ?? 0) + (d.month?.tokens_out ?? 0)} / ${d.quota?.max_tokens_per_month ?? "-"}</span>
+        <span class="tag">月费用 ${money(d.month?.cost_micros)}</span>
+      </div>
+    </div>
+    <div class="panel"><h2>逐任务明细（${d.period}）</h2>${table(["日期", "任务码", "输入 token", "输出 token", "费用"], rows)}</div>`;
+  $("#bill-load").onclick = async () => {
+    try {
+      const tid = $("#bill-tenant").value;
+      const period = $("#bill-period").value.trim();
+      const qs = new URLSearchParams({ tenant_id: tid, period });
+      const v = await api("/api/admin/billing?" + qs);
+      const erows = (v.entries || []).map((e) => `<tr><td>${esc(e.day)}</td><td>${esc(e.task_code)}</td><td>${e.tokens_in}</td><td>${e.tokens_out}</td><td>${money(e.cost_micros)}</td></tr>`).join("");
+      const chips = $("#tab-billing .row:nth-of-type(2)");
+      chips.innerHTML = `<span class="tag">套餐 ${esc(v.plan)}</span><span class="tag">生效 ${esc(v.effective_plan || v.plan)}</span><span class="tag">日任务 ${v.today?.tasks ?? 0} / ${v.quota?.max_tasks_per_day ?? "-"}</span><span class="tag">月 token ${(v.month?.tokens_in ?? 0) + (v.month?.tokens_out ?? 0)} / ${v.quota?.max_tokens_per_month ?? "-"}</span><span class="tag">月费用 ${money(v.month?.cost_micros)}</span>`;
+      $("#tab-billing .panel:last-child h2").textContent = `逐任务明细（${v.period}）`;
+      $("#tab-billing .panel:last-child tbody").innerHTML = erows;
+      notice("账单已刷新", "ok");
+    } catch (e) { notice(e.message, "err"); }
+  };
+}
+
+async function renderEvents() {
+  const d = await api("/api/admin/events?limit=200");
+  const rows = (d.events || []).map((e) => `<tr><td>${esc(e.id)}</td><td>${ts(e.ts_ms)}</td><td>${esc(e.tenant_id)}</td><td>${esc(e.kind)}</td><td>${esc(e.from_plan || "-")} → ${esc(e.to_plan || "-")}</td><td>${money(e.amount_micros)}</td><td>${esc(e.detail)}</td></tr>`).join("");
+  $("#tab-events").innerHTML = `<div class="panel"><h2>订阅与续费事件（最近 200 条）</h2>${table(["ID", "时间", "租户", "事件", "套餐变化", "金额", "备注"], rows)}</div>`;
+}
+
+async function renderTenants() {
+  const [td, ud, tk] = await Promise.all([
+    api("/api/admin/tenants"),
+    api("/api/admin/users"),
+    api("/api/admin/tokens"),
+  ]);
+  const trows = (td.tenants || []).map((t) => `<tr><td>${esc(t.id)}</td><td>${esc(t.name)}</td><td>${esc(t.plan)}</td><td>${ts(t.created_ms)}</td></tr>`).join("");
+  const urows = (ud.users || []).map((u) => `<tr><td>${esc(u.username)}</td><td>${esc(u.role)}</td><td>${esc(u.tenant_id)}</td><td>${ts(u.created_ms)}</td></tr>`).join("");
+  const krows = (tk.tokens || []).map((k) => `<tr><td>${esc(k.label || "-")}</td><td>${esc(k.user_id)}</td><td>${ts(k.last_used_ms)}</td><td>${k.revoked_ms ? "已撤销" : "有效"}</td><td>${k.revoked_ms ? "-" : `<button class="mini danger" data-revoke="${esc(k.id)}">撤销</button>`}</td></tr>`).join("");
+  $("#tab-tenants").innerHTML = `
+    <div class="panel"><h2>新建租户（返回一次性引导令牌）</h2>
+      <div class="row">
+        <input id="new-name" placeholder="租户名称" />
+        <select id="new-plan"><option value="free">free</option><option value="pro" selected>pro</option><option value="enterprise">enterprise</option></select>
+        <button class="primary" id="new-tenant">创建</button>
+      </div>
+      <div id="new-token" style="margin-top:10px"></div>
+    </div>
+    <div class="panel"><h2>租户</h2>${table(["ID", "名称", "套餐", "创建时间"], trows)}</div>
+    <div class="panel"><h2>用户</h2>${table(["用户名", "角色", "租户", "创建时间"], urows)}</div>
+    <div class="panel"><h2>令牌</h2>${table(["标签", "用户", "最近使用", "状态", "操作"], krows)}</div>`;
+  $("#new-tenant").onclick = async () => {
+    try {
+      const d = await api("/api/admin/tenants", "POST", { name: $("#new-name").value.trim(), plan: $("#new-plan").value });
+      $("#new-token").innerHTML = `<div class="muted">一次性引导令牌（仅显示一次）：</div><pre>${esc(d.token)}</pre>`;
+      notice("租户已创建", "ok");
+      await refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
+  $("#tab-tenants").querySelectorAll("[data-revoke]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api("/api/admin/tokens/revoke", "POST", { id: btn.dataset.revoke });
+        notice("令牌已撤销", "ok");
+        await refresh();
+      } catch (e) { notice(e.message, "err"); }
+    };
+  });
+}
+
+const RENDER = {
+  overview: renderOverview,
+  subscriptions: renderSubscriptions,
+  billing: renderBilling,
+  events: renderEvents,
+  tenants: renderTenants,
+};
+async function refresh() {
+  notice("");
+  if (!token()) { notice("请输入 owner / admin 令牌后连接。多租户首次启动会在内核 stderr 打印一次性 owner 引导令牌。"); return; }
+  try {
+    await loadTenants();
+    await RENDER[tab]();
+  } catch (e) { notice(e.message, "err"); }
+}
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.onclick = async () => {
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    tab = btn.dataset.tab;
+    $("#title").textContent = btn.textContent;
+    document.querySelectorAll("[id^='tab-']").forEach((s) => { s.style.display = "none"; });
+    $("#tab-" + tab).style.display = "block";
+    await refresh();
+  };
+});
+$("#connect").onclick = () => { sessionStorage.setItem("nexus_admin_token", token()); refresh(); };
+const saved = sessionStorage.getItem("nexus_admin_token");
+if (saved) { $("#token").value = saved; refresh(); }
+else notice("请输入 owner / admin 令牌后连接。多租户首次启动会在内核 stderr 打印一次性 owner 引导令牌。");
+</script>
+</body>
+</html>

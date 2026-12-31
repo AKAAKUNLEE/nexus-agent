@@ -151,4 +151,24 @@ Schema v4 新增 `plan_quotas(plan, max_tasks_per_day, max_tokens_per_month, max
 
 - `POST /api/tasks` 与 `POST /api/bundles` 在 `--multi-tenant` 下先做配额检查，超限回 `402 Payment Required` 与原因（日任务数 / 月 token / 月费用）；随后才 `claim_task_tenant`，避免超限占用任务码。
 - 任务执行完成后，内核工作线程以 `RunOutcome.result.usage` 调用 `record_task_usage` 幂等落账；重复导入/回放不重复计费。
-- `GET /api/admin/billing?period=YYYY-MM`（默认当月，仅 owner/admin）返回 `{scope, tenant_id, plan, period, quota, today, month, entries}`；非法 period 回 400，非管理员 403。
+- `GET /api/admin/billing?period=YYYY-MM`（默认当月，仅 owner/admin）返回 `{scope, tenant_id, plan, effective_plan, period, quota, today, month, entries}`；非法 period 回 400，非管理员 403；owner 可带 `?tenant_id=` 查看跨租户账单，普通 admin 越界回 403。
+- 按任务幂等记账与配额门禁均使用 `effective_plan`：`past_due` / `canceled` 时自动降级到 `free`。
+
+### 订阅生命周期、转化指标与管理后台（M3-C）
+
+Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month, started_ms, current_period_start_ms, current_period_end_ms, cancel_at_period_end, renewed_count, updated_ms)` 与 `billing_events(id, tenant_id, kind, from_plan, to_plan, amount_micros, ts_ms, detail)`。
+
+订阅状态 `trial|active|past_due|canceled`；未显式落订阅行的租户按 `tenants.plan` 合成只读默认订阅（`free`→`trial`，付费→`active`）。`effective_plan` 在 `past_due` / `canceled` 时返回 `free`，配额门禁与 `/api/admin/billing` 同步生效；`save_subscription` 在单事务内更新 `subscriptions`、`tenants.plan` 并写入 `billing_events`。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/admin/subscriptions` | GET / POST | 列订阅（owner 全平台，admin 本租户）/ 创建或调整订阅，写变更事件 |
+| `/api/admin/subscriptions/renew` | POST | `{tenant_id?, days?}` 周期顺延（过期从当前时间起算）、`renewed_count += 1`、写 `renewed` |
+| `/api/admin/subscriptions/cancel` | POST | `{tenant_id?, immediately?}` 期末取消写 `cancel_scheduled`；立即取消写 `canceled` 并降级 |
+| `/api/admin/subscriptions/mark-past-due` | POST | `{tenant_id?, detail?}` 标记欠费并立即降级到 `free` |
+| `/api/admin/metrics` | GET | 仅 `owner`：租户/状态分布、付费租户、MRR、转化率、续费与流失千分比 |
+| `/api/admin/events` | GET | 订阅与续费事件时间线（`?tenant_id=&limit=`） |
+
+指标口径：付费租户 = `active` 且月价 > 0；MRR = 活跃付费订阅月价之和；转化率 = 付费租户 / 租户总数；流失率 = `canceled` 事件数 / (租户总数 + `canceled` 事件数)。
+
+`GET /admin`（`--web-dir` 指向 `apps/web` 或含 `admin.html` 的目录）返回零构建单页管理后台壳，页面本身免鉴权且不含业务数据；所有数据请求经 `/api/admin/*` 携带 owner/admin Bearer 令牌。

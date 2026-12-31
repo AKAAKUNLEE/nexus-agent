@@ -29,6 +29,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: SCHEMA_V4,
     },
+    Migration {
+        version: 5,
+        sql: SCHEMA_V5,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -181,6 +185,40 @@ CREATE TABLE IF NOT EXISTS tenant_usage_daily (
     PRIMARY KEY (tenant_id, day, task_code)
 );
 CREATE INDEX IF NOT EXISTS idx_usage_daily_tenant_day ON tenant_usage_daily(tenant_id, day);
+"#;
+
+/// v5：订阅生命周期与转化/续费事件账本（M3-C）。
+///
+/// - `subscriptions` 每租户一行，状态 `trial|active|past_due|canceled`；
+///   `past_due` / `canceled` 时配额自动降级到 `free`，不影响历史用量账本；
+/// - `billing_events` 记录订阅变更与续费事件，供转化、续费与流失指标观测；
+/// - 兼容老库：没有订阅行的租户按 `tenants.plan` 合成默认订阅（只读）。
+const SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS subscriptions (
+    tenant_id                TEXT PRIMARY KEY,
+    plan                     TEXT NOT NULL DEFAULT 'free',
+    status                   TEXT NOT NULL DEFAULT 'trial',
+    price_micros_per_month   INTEGER NOT NULL DEFAULT 0,
+    started_ms               INTEGER NOT NULL,
+    current_period_start_ms  INTEGER NOT NULL,
+    current_period_end_ms    INTEGER NOT NULL,
+    cancel_at_period_end     INTEGER NOT NULL DEFAULT 0,
+    renewed_count            INTEGER NOT NULL DEFAULT 0,
+    updated_ms               INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_status ON subscriptions(status);
+CREATE TABLE IF NOT EXISTS billing_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id     TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    from_plan     TEXT NOT NULL DEFAULT '',
+    to_plan       TEXT NOT NULL DEFAULT '',
+    amount_micros INTEGER NOT NULL DEFAULT 0,
+    ts_ms         INTEGER NOT NULL,
+    detail        TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_billing_events_tenant ON billing_events(tenant_id, id);
+CREATE INDEX IF NOT EXISTS idx_billing_events_kind ON billing_events(kind);
 "#;
 
 /// 读取当前 schema 版本。

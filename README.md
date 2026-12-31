@@ -1,6 +1,6 @@
 # NexusAgent
 
-多智能体协作平台（M1 MVP、M2 四形态同源已完成，M3 商业化推进中）。一套 Rust 内核，独立协议与存储，不复用任何既有 Agent/MCP 代码或数据格式。
+多智能体协作平台（M1 MVP、M2 四形态同源、M3 商业化已完成）。一套 Rust 内核，独立协议与存储，不复用任何既有 Agent/MCP 代码或数据格式。
 
 > 策划案：`C:\Users\AKUNLEE\.codebuddy\plans\radiant-beacon-darwin-rQaomZIS.md`
 
@@ -14,6 +14,7 @@
 - **跨形态任务包**：`TASK-BUNDLE/v1`（任务卡 + 状态 + 子任务结果 + 审计流）支持导出/导入/校验与语义指纹回放。
 - **云端多租户（M3-A）**：schema v3 租户/用户/令牌表、SHA-256 令牌摘要、用户级 Bearer 鉴权、任务与账本按租户隔离、管理员 REST 面（`/api/admin/*`）。
 - **套餐配额与计量计费（M3-B）**：schema v4 `plan_quotas` / `tenant_usage_daily`，日任务数、月 token、月费用配额门禁（超限 402），按任务幂等记账与 `/api/admin/billing` 账单查询。
+- **订阅生命周期与管理后台（M3-C）**：schema v5 `subscriptions` / `billing_events`，`trial|active|past_due|canceled` 状态机、欠费/取消自动降级 `free` 配额、续费与转化/流失指标，以及 `/admin` 零构建单页云端管理后台。
 
 ## 形态与状态
 
@@ -36,7 +37,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 
 # 前端与桌面壳（desktop crate 不在 workspace 内，需清空继承的 CARGO_TARGET_DIR）
-npm.cmd run --prefix apps/web run build
+npm.cmd run --prefix apps/web build
 Remove-Item Env:CARGO_TARGET_DIR
 cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 ```
@@ -49,7 +50,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 产物：
 
-- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.2.0_x64-setup.exe`
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.3.0_x64-setup.exe`
 - `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
 
 ## 快速使用
@@ -81,7 +82,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 .\nexus-server.exe --cloud --multi-tenant --port 17626 --db Data\nexus.db
 ```
 
-默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。
+默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。加 `--web-dir ..\apps\web\dist` 后浏览器访问 `/admin` 即进入云端管理后台（指标、订阅、账单、事件、租户令牌），输入 owner/admin 令牌即可操作。
 
 HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。详见 [协议与网关契约](docs/protocol.md)。
 
@@ -100,3 +101,4 @@ HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GE
 - [M1 端到端验收清单](docs/M1-acceptance.md)
 - [M2 四形态同源与云端 beta 验收](docs/M2-acceptance.md)
 - [M3 商业化：多租户与用户级鉴权验收](docs/M3-acceptance.md)
+- 三平台同步与发版：`python scripts/push_all.py "<message>"`（同步 GitHub / Gitee / CNB 的 main/master）、`python scripts/release_all.py <tag> --stage <dir> [--body-file <notes>]`（创建 tag / Release 并上传 4 个资产；凭据读环境变量，不入库）
