@@ -108,3 +108,37 @@
 | `/*` | GET | `--web-dir` 静态托管 SPA（路径回退 `index.html`，canonicalize 防目录穿越） |
 
 审批走 `ChannelGate` + `ApprovalDecisionSink`，启动时 `recover_pending_approvals()` 将遗留待决项按 fail-safe 结清为拒绝并补审计。
+
+## 云端多租户与用户级鉴权（M3-A）
+
+`--cloud --multi-tenant`（或 `ServeOptions.multi_tenant = true`）在保留同一 `Engine` 的前提下启用用户级鉴权与租户隔离；不带 `--multi-tenant` 时维持 M2 单令牌 beta 行为。
+
+### Schema v3
+
+`PRAGMA user_version = 3` 新增四张表，不改动 v1 `tasks` 表结构，保证 `TASK-BUNDLE/v1` 与四形态语义指纹完全兼容：
+
+| 表 | 用途 |
+|---|---|
+| `tenants(id, name, plan, created_ms, updated_ms)` | 租户与套餐 |
+| `users(id, tenant_id, username, role, created_ms)` | 用户，`role ∈ owner\|admin\|member` |
+| `api_tokens(id, user_id, tenant_id, token_hash, label, created_ms, last_used_ms, revoked_ms)` | 用户令牌；仅存纯 Rust SHA-256 摘要，明文 `nt_<64hex>` 只在签发时返回一次 |
+| `task_tenants(task_code, tenant_id, bound_ms)` | 任务归属；`claim_task_tenant` 拒绝跨租户抢占同名任务码 |
+
+首次以 `--multi-tenant` 启动且库内无租户时，自动创建 `default` 租户（`pro`）、owner `admin` 并打印一次性引导令牌到 stderr；重启不重复引导。
+
+### 隔离规则
+
+- 所有 `/api/*` 必须携带 `Authorization: Bearer nt_...`；无效/已撤销令牌回 401；`/healthz` 免鉴权。
+- 任务提交、任务包导入先 `claim_task_tenant`，跨租户同名任务码回 403。
+- `/api/tasks`、`/api/tasks/{code}`、`/api/subtasks/{code}`、`/api/audit/{code}`、`/api/events/{code}`、`/api/bundles`、`/api/approvals/*` 仅返回本租户任务；不可见任务回 404（不泄露存在性）。
+- `/api/usage` 与 `/api/admin/usage` 按「归属租户的任务 → 子任务结果中的 `usage`」汇总，避免 `Router` 无 `task_code` 的 `model_call` 审计导致串户；并发任务归属精确。
+
+### 管理面（仅 `owner` / `admin`，其余角色 403）
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/admin/tenants` | GET / POST | 列出租户 / 创建租户并同时建立 owner 与一次性引导令牌（201） |
+| `/api/admin/users` | GET / POST | 本租户用户列表 / 创建用户（`tenant_id` 越界回 403） |
+| `/api/admin/tokens` | GET / POST | 本租户令牌元数据（不含摘要与明文）/ 为租户内用户签发令牌（201 返回 `raw_token`） |
+| `/api/admin/tokens/revoke` | POST | `{id}` 撤销本租户令牌；跨租户令牌回 403 |
+| `/api/admin/usage` | GET | 本租户用量/成本汇总（`scope:"tenant"`） |

@@ -1,6 +1,6 @@
 # NexusAgent
 
-多智能体协作平台（M1 MVP 已完成，M2 四形态同源推进中）。一套 Rust 内核，独立协议与存储，不复用任何既有 Agent/MCP 代码或数据格式。
+多智能体协作平台（M1 MVP、M2 四形态同源已完成，M3 商业化推进中）。一套 Rust 内核，独立协议与存储，不复用任何既有 Agent/MCP 代码或数据格式。
 
 > 策划案：`C:\Users\AKUNLEE\.codebuddy\plans\radiant-beacon-darwin-rQaomZIS.md`
 
@@ -12,6 +12,7 @@
 - **L3 账本**：SQLite WAL，`EVENT/v1` 审计流、检查点、审批记录、用量与成本汇总。
 - **L4 模型路由**：本地 OpenAI 兼容端点 → BYOK → 平台兜底（默认关闭），SSE + function calling 归一化，失败降级与成本计量。
 - **跨形态任务包**：`TASK-BUNDLE/v1`（任务卡 + 状态 + 子任务结果 + 审计流）支持导出/导入/校验与语义指纹回放。
+- **云端多租户（M3-A）**：schema v3 租户/用户/令牌表、SHA-256 令牌摘要、用户级 Bearer 鉴权、任务与账本按租户隔离、管理员 REST 面（`/api/admin/*`）。
 
 ## 形态与状态
 
@@ -20,7 +21,7 @@
 | 便携桌面应用 | 已完成 | `NexusAgent Desktop.exe`（Tauri 壳 + React 控制台 + 常驻内核 + 环回 HTTP 网关） |
 | CLI + MCP Server | 已完成 | `nexus-server run|status|audit|tools|bundle`、`nexus-server --mcp` |
 | 本地 Web 服务 | 已完成 | `nexus-server --serve [--web-dir apps/web/dist]`（REST + EVENT/v1 SSE + SPA） |
-| 云端服务 | 同壳 beta | `nexus-server --cloud`（复用 `--serve` HTTP 壳，默认 `0.0.0.0` + 强制 Bearer token） |
+| 云端服务 | 同壳 beta / M3-A 多租户 | `nexus-server --cloud [--multi-tenant]`（复用 `--serve` HTTP 壳，默认 `0.0.0.0` + 强制 Bearer token） |
 
 桌面壳、CLI/MCP、本地 Web 与云端共用同一个 `nexus-server` 内核；壳只管进程生命周期与传输，不实现编排。
 
@@ -76,9 +77,10 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 ```powershell
 .\nexus-server.exe --serve --port 17625 --web-dir ..\apps\web\dist --db Data\nexus.db
 .\nexus-server.exe --cloud --port 17626 --token <TOKEN> --db Data\nexus.db
+.\nexus-server.exe --cloud --multi-tenant --port 17626 --db Data\nexus.db
 ```
 
-默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz` 免鉴权；其余端点需 `Authorization: Bearer <token>`。
+默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。
 
 HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。详见 [协议与网关契约](docs/protocol.md)。
 
@@ -96,3 +98,4 @@ HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GE
 - [权限、沙箱与审批模型](docs/security.md)
 - [M1 端到端验收清单](docs/M1-acceptance.md)
 - [M2 四形态同源与云端 beta 验收](docs/M2-acceptance.md)
+- [M3 商业化：多租户与用户级鉴权验收](docs/M3-acceptance.md)

@@ -10,6 +10,8 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
     #[error("migration {0} failed: {1}")]
     Migration(i64, String),
     #[error("protocol error: {0}")]

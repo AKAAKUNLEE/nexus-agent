@@ -12,6 +12,7 @@ mod checkpoint;
 mod error;
 mod migrate;
 mod task_repo;
+mod tenant_repo;
 
 pub use approval_repo::{
     APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, ApprovalInput, ApprovalRow,
@@ -19,6 +20,9 @@ pub use approval_repo::{
 pub use audit::AuditEntry;
 pub use error::{Result, StoreError};
 pub use task_repo::{Session, SubTaskRow, TaskSummary};
+pub use tenant_repo::{
+    ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, AuthPrincipal, Tenant, TokenRow, User,
+};
 
 use std::path::Path;
 use std::sync::Mutex;

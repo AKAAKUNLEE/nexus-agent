@@ -21,6 +21,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: SCHEMA_V2,
     },
+    Migration {
+        version: 3,
+        sql: SCHEMA_V3,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -105,6 +109,48 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
 CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_code);
+"#;
+
+/// v3：云端多租户与用户级鉴权（M3-A）。
+///
+/// 设计要点：
+/// - `api_tokens` 只存 SHA-256 摘要，明文令牌仅在签发时返回一次；
+/// - 任务归属单独落在 `task_tenants`，不改动 v1 `tasks` 表结构，
+///   从而保证 TASK-BUNDLE/v1 与四形态语义指纹完全不受影响；
+/// - 未绑定租户的历史任务视为本地单租户数据，仅在单令牌模式可见。
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS tenants (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    plan       TEXT NOT NULL DEFAULT 'free',
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+    id         TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL REFERENCES tenants(id),
+    username   TEXT NOT NULL UNIQUE,
+    role       TEXT NOT NULL DEFAULT 'member',
+    created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL REFERENCES users(id),
+    tenant_id    TEXT NOT NULL REFERENCES tenants(id),
+    token_hash   TEXT NOT NULL UNIQUE,
+    label        TEXT NOT NULL DEFAULT '',
+    created_ms   INTEGER NOT NULL,
+    last_used_ms INTEGER,
+    revoked_ms   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tokens_tenant ON api_tokens(tenant_id);
+CREATE TABLE IF NOT EXISTS task_tenants (
+    task_code  TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL REFERENCES tenants(id),
+    bound_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_tenants_tenant ON task_tenants(tenant_id);
 "#;
 
 /// 读取当前 schema 版本。

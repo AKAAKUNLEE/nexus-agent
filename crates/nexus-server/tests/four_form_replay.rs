@@ -219,6 +219,7 @@ fn four_forms_replay_same_bundle_fingerprint_and_event_sequence() {
         web_dir: None,
         engine: engine_for(&web_ws, &config),
         service: "local-web",
+        multi_tenant: false,
     })
     .expect("spawn local web");
     let (status, body) = http(
@@ -243,6 +244,7 @@ fn four_forms_replay_same_bundle_fingerprint_and_event_sequence() {
         web_dir: None,
         engine: engine_for(&cloud_ws, &config),
         service: "cloud",
+        multi_tenant: false,
     })
     .expect("spawn cloud");
     let (status, body) = http(

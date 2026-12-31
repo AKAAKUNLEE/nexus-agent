@@ -727,9 +727,61 @@ pub(crate) fn usage_summary_json(store: &Store, code: Option<&str>) -> Result<Va
     let entries = store
         .query_audit(code, Some(AUDIT_MODEL_CALL), USAGE_SCAN_LIMIT)
         .map_err(|e| e.to_string())?;
+    Ok(usage_summary_from_entries(
+        &entries.iter().collect::<Vec<_>>(),
+        if code.is_some() { "task" } else { "global" },
+        code,
+    ))
+}
+
+/// 按租户汇总用量（M3-A 多租户隔离）。
+///
+/// `Router` 的 `model_call` 审计不携带 task_code（路由层与任务层解耦），
+/// 因此租户账本以「归属该租户的任务 → 子任务结果中的 usage」为准，
+/// 保证并发执行时归属精确、不会串户。
+pub(crate) fn usage_summary_json_for_tenant(
+    store: &Store,
+    tenant_id: &str,
+) -> Result<Value, String> {
+    let codes = store
+        .list_task_codes_for_tenant(tenant_id)
+        .map_err(|e| e.to_string())?;
+    let mut calls = 0u64;
+    let (mut tokens_in, mut tokens_out, mut cost_micros) = (0u64, 0u64, 0u64);
+    for code in &codes {
+        let rows = store.list_subtasks(code).map_err(|e| e.to_string())?;
+        for row in rows {
+            let Some(result) = row.result else { continue };
+            let Some(usage) = result.get("usage") else { continue };
+            calls += 1;
+            tokens_in += usage.get("tokens_in").and_then(Value::as_u64).unwrap_or(0);
+            tokens_out += usage.get("tokens_out").and_then(Value::as_u64).unwrap_or(0);
+            cost_micros += usage.get("cost_micros").and_then(Value::as_u64).unwrap_or(0);
+        }
+    }
+    Ok(json!({
+        "scope": "tenant",
+        "code": null,
+        "tasks": codes.len(),
+        "calls": calls,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "cost_micros": cost_micros,
+        "by_kind": {
+            "subtask_usage": {
+                "count": calls,
+                "tokens_in": tokens_in,
+                "tokens_out": tokens_out,
+                "cost_micros": cost_micros,
+            }
+        },
+    }))
+}
+
+fn usage_summary_from_entries(entries: &[&AuditEntry], scope: &str, code: Option<&str>) -> Value {
     let mut task_codes = BTreeSet::new();
     let (mut tokens_in, mut tokens_out, mut cost_micros) = (0u64, 0u64, 0u64);
-    for entry in &entries {
+    for entry in entries {
         if let Some(task_code) = &entry.task_code {
             task_codes.insert(task_code.clone());
         }
@@ -751,8 +803,8 @@ pub(crate) fn usage_summary_json(store: &Store, code: Option<&str>) -> Result<Va
             "cost_micros": cost_micros,
         }),
     );
-    Ok(json!({
-        "scope": if code.is_some() { "task" } else { "global" },
+    json!({
+        "scope": scope,
         "code": code,
         "tasks": task_codes.len(),
         "calls": entries.len(),
@@ -760,7 +812,7 @@ pub(crate) fn usage_summary_json(store: &Store, code: Option<&str>) -> Result<Va
         "tokens_out": tokens_out,
         "cost_micros": cost_micros,
         "by_kind": Value::Object(by_kind),
-    }))
+    })
 }
 
 fn str_param<'a>(args: &'a Value, name: &str) -> Option<&'a str> {

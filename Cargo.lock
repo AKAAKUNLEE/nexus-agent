@@ -702,6 +702,7 @@ version = "0.1.0"
 dependencies = [
  "nexus-protocol",
  "rusqlite",
+ "serde",
  "serde_json",
  "thiserror",
 ]

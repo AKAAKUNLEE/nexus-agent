@@ -1,0 +1,28 @@
+# M3 商业化验收清单（M3-A 多租户与用户级鉴权）
+
+对应策划案 L85「L5 商业化：账号与组织、授权服务、用量计量与账单、管理后台」。本文件记录 M3-A（云端多租户与用户级鉴权）的出口判据与证据；计费账单、管理后台前端与席位配额属后续轮次。
+
+## 清单逐项
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | Schema v3 迁移幂等，v1/v2 旧库可平滑升级，`TASK-BUNDLE/v1` 与四形态指纹不受影响 | 通过 | `crates/nexus-store/src/migrate.rs`、`tests/store.rs::migration_v2_applies_on_top_of_v1_database`（SCHEMA_VERSION=3）、`tests/four_form_replay.rs` |
+| 2 | 用户令牌只存 SHA-256 摘要，明文仅签发时返回；签发/鉴权/撤销/最后使用时间完整 | 通过 | `crates/nexus-store/src/tenant_repo.rs`、`tests/tenant_repo.rs::tenant_user_token_lifecycle_and_task_claim` |
+| 3 | 首次 `--multi-tenant` 启动引导 `default` 租户与 owner 令牌，重启不重复引导 | 通过 | `tests/multi_tenant.rs::multi_tenant_bootstrap_once_and_restart_reuses_tenant` |
+| 4 | 任务/审计/子任务/任务包/SSE/审批按租户隔离，跨租户同名任务码不可抢占 | 通过 | `tests/multi_tenant.rs::multi_tenant_isolation_admin_api_and_token_revocation` |
+| 5 | 管理员端点按 `owner/admin` 角色授权，跨租户管理与跨租户撤销令牌均 403 | 通过 | 同上 |
+| 6 | 用量按租户归属汇总，并发执行不串户 | 通过 | 同上（`scope:"tenant"`、Alpha 1 次调用 / Beta 0 次） |
+
+## 运行方式
+
+```powershell
+.\nexus-server.exe --cloud --multi-tenant --host 0.0.0.0 --port 17626 --db Data\nexus.db --web-dir ..\apps\web\dist
+```
+
+首次启动 stderr 输出一次性引导令牌：`[cloud] multi-tenant bootstrap: tenant=... user=admin token=nt_...`。随后用该令牌调用 `POST /api/admin/tenants`、`POST /api/admin/users`、`POST /api/admin/tokens` 完成组织与成员 onboarding。
+
+## 与 M2 beta 的边界差异
+
+- 不带 `--multi-tenant` 时，`--cloud` 仍是 M2 单令牌 beta，行为与四形态回放测试完全一致。
+- 带 `--multi-tenant` 时，服务级 `--token` 不再作为通用超级口令；所有 `/api/*` 必须走用户令牌解析主体。
+- 尚未实现：TLS 反向代理、订阅套餐限额/席位计费、账单导出与 Web 管理后台。

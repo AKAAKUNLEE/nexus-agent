@@ -9,7 +9,7 @@
 //! 未显式指定时自动生成并输出到 stderr；`/healthz` 免鉴权。
 //! 审批走 ChannelGate（待决落库 + 审计），UI 经 `/api/approvals/*` 答复。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -20,12 +20,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nexus_protocol::{Event, PROTOCOL_VERSION, TaskBundle, TaskCard, bundle_fingerprint, validate};
 use nexus_runtime::{ApprovalDecision, ApprovalDecisionSink, Runtime};
-use nexus_store::Store;
+use nexus_store::{AuthPrincipal, Store, ROLE_OWNER};
 use serde_json::{Value, json};
 
 use crate::cli::status_json;
 use crate::engine::{EngineOptions, open_with_channel_gate};
-use crate::mcp::{audit_json, subtask_json, usage_summary_json};
+use crate::mcp::{audit_json, subtask_json, usage_summary_json, usage_summary_json_for_tenant};
 
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -35,6 +35,8 @@ pub struct ServeOptions {
     pub web_dir: Option<PathBuf>,
     pub engine: EngineOptions,
     pub service: &'static str,
+    /// 开启 M3-A 用户级令牌鉴权与多租户隔离（默认关闭，兼容单令牌 beta）。
+    pub multi_tenant: bool,
 }
 
 struct Server {
@@ -44,6 +46,7 @@ struct Server {
     token: Option<String>,
     web_dir: Option<PathBuf>,
     service: &'static str,
+    multi_tenant: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -108,6 +111,26 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
     let runtime = Arc::clone(engine.runtime());
     drop(engine);
 
+    // M3-A：首次以多租户模式启动时创建默认租户/owner 并输出一次性引导令牌；
+    // 明文令牌仅此刻打印，库内只存 SHA-256 摘要。
+    if options.multi_tenant
+        && store.list_tenants().map_err(|e| e.to_string())?.is_empty()
+    {
+        let tenant = store
+            .create_tenant("default", "pro")
+            .map_err(|e| e.to_string())?;
+        let owner = store
+            .create_user(&tenant.id, "admin", ROLE_OWNER)
+            .map_err(|e| e.to_string())?;
+        let (_, bootstrap) = store
+            .issue_token(&owner.id, "bootstrap")
+            .map_err(|e| e.to_string())?;
+        eprintln!(
+            "[{}] multi-tenant bootstrap: tenant={} user=admin token={bootstrap}",
+            options.service, tenant.id
+        );
+    }
+
     let listener = TcpListener::bind((host, options.port))
         .map_err(|e| format!("bind {}:{} failed: {e}", options.host, options.port))?;
     listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
@@ -129,6 +152,7 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
         token: token.clone(),
         web_dir: options.web_dir,
         service: options.service,
+        multi_tenant: options.multi_tenant,
         stop: Arc::clone(&stop),
     });
     let stop_thread = Arc::clone(&stop);
@@ -161,7 +185,8 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
 /// 用法：
 ///   nexus-server serve [--host 127.0.0.1] [--port 17625] [--token T]
 ///                     [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]
-///   nexus-server cloud [--host 0.0.0.0] [--port 17626] ...（非环回强制 Bearer token）
+///   nexus-server cloud [--host 0.0.0.0] [--port 17626] [--multi-tenant] ...
+///                     （非环回强制 Bearer token；--multi-tenant 启用用户级令牌与租户隔离）
 pub fn dispatch(args: &[String], service: &'static str) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         usage(service);
@@ -172,10 +197,16 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
     let mut port: u16 = if is_cloud { 17626 } else { 17625 };
     let mut token = None;
     let mut web_dir = None;
+    let mut multi_tenant = false;
     let mut engine = EngineOptions::portable_defaults();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
+        if arg == "--multi-tenant" {
+            multi_tenant = true;
+            index += 1;
+            continue;
+        }
         let Some(key) = arg.strip_prefix("--") else {
             eprintln!("unexpected argument: {arg}");
             usage(service);
@@ -215,6 +246,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
         web_dir,
         engine,
         service,
+        multi_tenant,
     }) {
         Ok(_) => 0,
         Err(e) => {
@@ -226,7 +258,7 @@ pub fn dispatch(args: &[String], service: &'static str) -> i32 {
 
 fn usage(service: &str) {
     eprintln!(
-        "usage: nexus-server {service} [--host HOST] [--port PORT] [--token TOKEN]\n  \
+        "usage: nexus-server {service} [--host HOST] [--port PORT] [--token TOKEN] [--multi-tenant]\n  \
          [--web-dir DIR] [--db PATH] [--config PATH] [--workspace DIR]"
     );
 }
@@ -346,6 +378,7 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
@@ -388,13 +421,38 @@ fn mime_for(path: &Path) -> &'static str {
 // ---------------------------------------------------------------------------
 
 impl Server {
-    fn authorized(&self, req: &Request) -> bool {
-        let Some(expected) = &self.token else {
-            return true;
-        };
-        req.header("authorization")
-            .and_then(|v| v.strip_prefix("Bearer "))
-            == Some(expected.as_str())
+    /// 解析 Bearer 主体：多租户模式查用户令牌表，单令牌模式比对服务级 token。
+    fn principal(&self, req: &Request) -> Result<Option<AuthPrincipal>, String> {
+        let raw = req
+            .header("authorization")
+            .and_then(|v| v.strip_prefix("Bearer "));
+        if self.multi_tenant {
+            let Some(raw) = raw else {
+                return Ok(None);
+            };
+            return self.store.authenticate_token(raw).map_err(|e| e.to_string());
+        }
+        // 单令牌模式：未配置服务令牌时（本地回环）免鉴权；配置了则严格比对。
+        if self.token.is_none() || raw == self.token.as_deref() {
+            return Ok(Some(AuthPrincipal {
+                token_id: "service".into(),
+                user_id: "service".into(),
+                tenant_id: "local".into(),
+                username: "service".into(),
+                role: ROLE_OWNER.into(),
+                plan: "local".into(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// 任务是否属于当前主体所属租户；单令牌模式全部可见。
+    fn visible_task(&self, principal: &AuthPrincipal, code: &str) -> Result<bool, String> {
+        if !self.multi_tenant {
+            return Ok(true);
+        }
+        Ok(self.store.task_tenant(code).map_err(|e| e.to_string())?.as_deref()
+            == Some(principal.tenant_id.as_str()))
     }
 
     fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
@@ -411,11 +469,16 @@ impl Server {
                 &json!({"ok": true, "kernel_alive": true, "service": self.service}),
             );
         }
-        if !self.authorized(&req) {
-            return json_error(&mut stream, 401, "missing or invalid bearer token");
+        let principal = match self.principal(&req) {
+            Ok(Some(p)) => p,
+            Ok(None) => return json_error(&mut stream, 401, "missing or invalid bearer token"),
+            Err(e) => return json_error(&mut stream, 500, &e),
+        };
+        if req.path.starts_with("/api/admin/") && !principal.is_admin() {
+            return json_error(&mut stream, 403, "admin role required");
         }
         if req.path.starts_with("/api/") {
-            return self.handle_api(&mut stream, &req);
+            return self.handle_api(&mut stream, &req, &principal);
         }
         self.handle_static(&mut stream, &req)
     }
@@ -452,42 +515,95 @@ impl Server {
         }
     }
 
-    fn handle_api(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+    fn handle_api(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
         let path = req.path.as_str();
         let store = self.store.as_ref();
         match (req.method.as_str(), path) {
-            ("GET", "/api/tasks") => match store.list_tasks(None) {
-                Ok(tasks) => write_json(
+            ("GET", "/api/tasks") => {
+                let mut tasks = match store.list_tasks(None) {
+                    Ok(tasks) => tasks,
+                    Err(e) => return json_error(stream, 500, &e.to_string()),
+                };
+                if self.multi_tenant {
+                    match store.list_task_codes_for_tenant(&principal.tenant_id) {
+                        Ok(codes) => {
+                            let allowed: BTreeSet<String> = codes.into_iter().collect();
+                            tasks.retain(|t| allowed.contains(&t.code));
+                        }
+                        Err(e) => return json_error(stream, 500, &e.to_string()),
+                    }
+                }
+                write_json(
                     stream,
                     200,
                     &json!({"tasks": tasks.iter().map(|t| json!({
                         "code": t.code, "goal": t.goal, "status": t.status, "created_ms": t.created_ms
                     })).collect::<Vec<_>>()}),
-                ),
-                Err(e) => json_error(stream, 500, &e.to_string()),
-            },
-            ("POST", "/api/tasks") => self.submit_task(stream, req),
-            ("GET", "/api/usage") => match usage_summary_json(store, req.query("code")) {
-                Ok(value) => write_json(stream, 200, &value),
-                Err(e) => json_error(stream, 500, &e),
-            },
+                )
+            }
+            ("POST", "/api/tasks") => self.submit_task(stream, req, principal),
+            ("GET", "/api/usage") => {
+                if self.multi_tenant {
+                    let value = match usage_summary_json_for_tenant(store, &principal.tenant_id) {
+                        Ok(value) => value,
+                        Err(e) => return json_error(stream, 500, &e),
+                    };
+                    if let Some(code) = req.query("code") {
+                        if !self.visible_task(principal, code).unwrap_or(false) {
+                            return json_error(stream, 404, "task not found in tenant");
+                        }
+                        return match usage_summary_json(store, Some(code)) {
+                            Ok(v) => write_json(stream, 200, &v),
+                            Err(e) => json_error(stream, 500, &e),
+                        };
+                    }
+                    write_json(stream, 200, &value)
+                } else {
+                    match usage_summary_json(store, req.query("code")) {
+                        Ok(value) => write_json(stream, 200, &value),
+                        Err(e) => json_error(stream, 500, &e),
+                    }
+                }
+            }
             ("GET", "/api/approvals/pending") => match store.list_pending_approvals() {
-                Ok(rows) => write_json(
-                    stream,
-                    200,
-                    &json!({"approvals": rows.iter().map(|r| json!({
-                        "code": r.code, "kind": r.kind, "task_code": r.task_code,
-                        "subtask_id": r.subtask_id, "risk": r.risk, "tool": r.tool,
-                        "detail": r.detail,
-                    })).collect::<Vec<_>>()}),
-                ),
+                Ok(rows) => {
+                    let mut rows = rows;
+                    if self.multi_tenant {
+                        let mut visible = Vec::new();
+                        for r in rows {
+                            match self.visible_task(principal, &r.task_code) {
+                                Ok(true) => visible.push(r),
+                                Ok(false) => {}
+                                Err(e) => return json_error(stream, 500, &e),
+                            }
+                        }
+                        rows = visible;
+                    }
+                    write_json(
+                        stream,
+                        200,
+                        &json!({"approvals": rows.iter().map(|r| json!({
+                            "code": r.code, "kind": r.kind, "task_code": r.task_code,
+                            "subtask_id": r.subtask_id, "risk": r.risk, "tool": r.tool,
+                            "detail": r.detail,
+                        })).collect::<Vec<_>>()}),
+                    )
+                }
                 Err(e) => json_error(stream, 500, &e.to_string()),
             },
-            ("POST", "/api/approvals/respond") => self.respond_approval(stream, req),
+            ("POST", "/api/approvals/respond") => self.respond_approval(stream, req, principal),
             ("GET", "/api/bundles") => {
                 let Some(code) = req.query("code") else {
                     return json_error(stream, 400, "missing code");
                 };
+                if !self.visible_task(principal, code).unwrap_or(false) {
+                    return json_error(stream, 404, "task not found in tenant");
+                }
                 match store.export_bundle(code) {
                     Ok(bundle) => {
                         write_json(stream, 200, &serde_json::to_value(bundle).unwrap_or_default())
@@ -495,14 +611,20 @@ impl Server {
                     Err(e) => json_error(stream, 404, &e.to_string()),
                 }
             }
-            ("POST", "/api/bundles") => self.import_bundle(stream, req),
+            ("POST", "/api/bundles") => self.import_bundle(stream, req, principal),
             ("GET", path) if path.starts_with("/api/events/") => {
                 let code = path.trim_start_matches("/api/events/");
+                if !self.visible_task(principal, code).unwrap_or(false) {
+                    return json_error(stream, 404, "task not found in tenant");
+                }
                 let after = req.query("after_seq").and_then(|v| v.parse().ok()).unwrap_or(0);
                 self.stream_events(stream, code, after)
             }
             ("GET", path) if path.starts_with("/api/tasks/") => {
                 let code = path.trim_start_matches("/api/tasks/");
+                if !self.visible_task(principal, code).unwrap_or(false) {
+                    return json_error(stream, 404, "task not found in tenant");
+                }
                 match status_json(store, code) {
                     Ok(value) => write_json(stream, 200, &value),
                     Err(e) => json_error(stream, 404, &e),
@@ -510,6 +632,9 @@ impl Server {
             }
             ("GET", path) if path.starts_with("/api/audit/") => {
                 let code = path.trim_start_matches("/api/audit/");
+                if !self.visible_task(principal, code).unwrap_or(false) {
+                    return json_error(stream, 404, "task not found in tenant");
+                }
                 let limit = req
                     .query("limit")
                     .and_then(|v| v.parse::<i64>().ok())
@@ -528,6 +653,9 @@ impl Server {
             }
             ("GET", path) if path.starts_with("/api/subtasks/") => {
                 let code = path.trim_start_matches("/api/subtasks/");
+                if !self.visible_task(principal, code).unwrap_or(false) {
+                    return json_error(stream, 404, "task not found in tenant");
+                }
                 match store.list_subtasks(code) {
                     Ok(rows) => write_json(
                         stream,
@@ -537,17 +665,68 @@ impl Server {
                     Err(e) => json_error(stream, 500, &e.to_string()),
                 }
             }
+            // ---------- M3-A 管理面 ----------
+            ("GET", "/api/admin/tenants") => match store.list_tenants() {
+                Ok(rows) => write_json(stream, 200, &json!({"tenants": rows})),
+                Err(e) => json_error(stream, 500, &e.to_string()),
+            },
+            ("POST", "/api/admin/tenants") => self.admin_create_tenant(stream, req),
+            ("GET", "/api/admin/users") => {
+                let tenant_id = req.query("tenant_id").unwrap_or(&principal.tenant_id);
+                if tenant_id != principal.tenant_id {
+                    return json_error(stream, 403, "cross-tenant admin access denied");
+                }
+                match store.list_users(Some(tenant_id)) {
+                    Ok(rows) => write_json(stream, 200, &json!({"users": rows})),
+                    Err(e) => json_error(stream, 500, &e.to_string()),
+                }
+            }
+            ("POST", "/api/admin/users") => self.admin_create_user(stream, req, principal),
+            ("GET", "/api/admin/tokens") => {
+                let tenant_id = req.query("tenant_id").unwrap_or(&principal.tenant_id);
+                if tenant_id != principal.tenant_id {
+                    return json_error(stream, 403, "cross-tenant admin access denied");
+                }
+                match store.list_tokens(Some(tenant_id)) {
+                    Ok(rows) => write_json(stream, 200, &json!({"tokens": rows})),
+                    Err(e) => json_error(stream, 500, &e.to_string()),
+                }
+            }
+            ("POST", "/api/admin/tokens") => self.admin_issue_token(stream, req, principal),
+            ("POST", "/api/admin/tokens/revoke") => self.admin_revoke_token(stream, req, principal),
+            ("GET", "/api/admin/usage") => {
+                let tenant_id = req.query("tenant_id").unwrap_or(&principal.tenant_id);
+                if tenant_id != principal.tenant_id {
+                    return json_error(stream, 403, "cross-tenant admin access denied");
+                }
+                match usage_summary_json_for_tenant(store, tenant_id) {
+                    Ok(value) => write_json(stream, 200, &value),
+                    Err(e) => json_error(stream, 500, &e),
+                }
+            }
             _ => json_error(stream, 404, "unknown endpoint"),
         }
     }
 
-    fn submit_task(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+    fn submit_task(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
         let card: TaskCard = match serde_json::from_slice(&req.body) {
             Ok(card) => card,
             Err(e) => return json_error(stream, 400, &format!("invalid card json: {e}")),
         };
         if let Err(e) = validate(&card) {
             return json_error(stream, 400, &format!("invalid card: {e}"));
+        }
+        if self.multi_tenant {
+            match self.store.claim_task_tenant(&card.code, &principal.tenant_id) {
+                Ok(true) => {}
+                Ok(false) => return json_error(stream, 403, "task code belongs to another tenant"),
+                Err(e) => return json_error(stream, 500, &e.to_string()),
+            }
         }
         let code = card.code.clone();
         let log_code = code.clone();
@@ -561,7 +740,12 @@ impl Server {
         write_json(stream, 202, &json!({"ok": true, "code": code, "status": "accepted"}))
     }
 
-    fn respond_approval(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+    fn respond_approval(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
         let body: Value = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
             Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
@@ -569,6 +753,16 @@ impl Server {
         let Some(code) = body.get("code").and_then(Value::as_str) else {
             return json_error(stream, 400, "missing code");
         };
+        if self.multi_tenant {
+            let pending = self.store.list_pending_approvals().unwrap_or_default();
+            let owner = pending.iter().find(|r| r.code == code);
+            let Some(owner) = owner else {
+                return json_error(stream, 404, "approval not found or already decided");
+            };
+            if !self.visible_task(principal, &owner.task_code).unwrap_or(false) {
+                return json_error(stream, 404, "approval not found in tenant");
+            }
+        }
         let approved = body.get("approved").and_then(Value::as_bool).unwrap_or(false);
         let reason = body.get("reason").and_then(Value::as_str).unwrap_or("");
         let decision = if approved {
@@ -583,11 +777,26 @@ impl Server {
         }
     }
 
-    fn import_bundle(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+    fn import_bundle(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
         let bundle: TaskBundle = match serde_json::from_slice(&req.body) {
             Ok(b) => b,
             Err(e) => return json_error(stream, 400, &format!("invalid bundle json: {e}")),
         };
+        if self.multi_tenant {
+            match self
+                .store
+                .claim_task_tenant(&bundle.task.code, &principal.tenant_id)
+            {
+                Ok(true) => {}
+                Ok(false) => return json_error(stream, 403, "task code belongs to another tenant"),
+                Err(e) => return json_error(stream, 500, &e.to_string()),
+            }
+        }
         match self.store.import_bundle(&bundle) {
             Ok(()) => write_json(
                 stream,
@@ -595,6 +804,118 @@ impl Server {
                 &json!({"ok": true, "task_code": bundle.task.code, "fingerprint": bundle_fingerprint(&bundle)}),
             ),
             Err(e) => json_error(stream, 400, &e.to_string()),
+        }
+    }
+
+    /// 创建租户并同时建立 owner 与一次性引导令牌。
+    fn admin_create_tenant(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let Some(name) = body.get("name").and_then(Value::as_str) else {
+            return json_error(stream, 400, "missing name");
+        };
+        let plan = body.get("plan").and_then(Value::as_str).unwrap_or("free");
+        let store = self.store.as_ref();
+        let tenant = match store.create_tenant(name, plan) {
+            Ok(t) => t,
+            Err(e) => return json_error(stream, 400, &e.to_string()),
+        };
+        let owner = match store.create_user(&tenant.id, "admin", ROLE_OWNER) {
+            Ok(u) => u,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        let (_, raw) = match store.issue_token(&owner.id, "bootstrap") {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 500, &e.to_string()),
+        };
+        write_json(
+            stream,
+            201,
+            &json!({"tenant": tenant, "owner": owner, "token": raw}),
+        )
+    }
+
+    fn admin_create_user(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let tenant_id = body
+            .get("tenant_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&principal.tenant_id);
+        if tenant_id != principal.tenant_id {
+            return json_error(stream, 403, "cross-tenant admin access denied");
+        }
+        let Some(username) = body.get("username").and_then(Value::as_str) else {
+            return json_error(stream, 400, "missing username");
+        };
+        let role = body.get("role").and_then(Value::as_str).unwrap_or("member");
+        match self.store.create_user(tenant_id, username, role) {
+            Ok(user) => write_json(stream, 201, &json!({"user": user})),
+            Err(e) => json_error(stream, 400, &e.to_string()),
+        }
+    }
+
+    fn admin_issue_token(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let Some(user_id) = body.get("user_id").and_then(Value::as_str) else {
+            return json_error(stream, 400, "missing user_id");
+        };
+        let label = body.get("label").and_then(Value::as_str).unwrap_or("");
+        let users = self.store.list_users(Some(&principal.tenant_id)).unwrap_or_default();
+        if !users.iter().any(|u| u.id == user_id) {
+            return json_error(stream, 403, "user not in tenant");
+        }
+        match self.store.issue_token(user_id, label) {
+            Ok((row, raw)) => write_json(
+                stream,
+                201,
+                &json!({"token": row, "raw_token": raw}),
+            ),
+            Err(e) => json_error(stream, 400, &e.to_string()),
+        }
+    }
+
+    fn admin_revoke_token(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let Some(id) = body.get("id").and_then(Value::as_str) else {
+            return json_error(stream, 400, "missing id");
+        };
+        let tokens = self
+            .store
+            .list_tokens(Some(&principal.tenant_id))
+            .unwrap_or_default();
+        if !tokens.iter().any(|t| t.id == id) {
+            return json_error(stream, 403, "token not in tenant");
+        }
+        match self.store.revoke_token(id) {
+            Ok(true) => write_json(stream, 200, &json!({"ok": true, "id": id})),
+            Ok(false) => json_error(stream, 404, "token not found"),
+            Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }
 
