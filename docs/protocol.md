@@ -1,0 +1,110 @@
+# NexusAgent 协议与网关契约（v1）
+
+独立协议，`PROTOCOL_VERSION = "v1"`，M2 前冻结；字段变更须升版本。定义见 `crates/nexus-protocol/src/lib.rs`。
+
+## TASK-CARD/v1
+
+```json
+{
+  "protocol_version": "v1",
+  "code": "task-20261231-0001",
+  "goal": "分析并汇总两份材料",
+  "dag": [
+    { "id": "s1", "role": "executor", "depends_on": [], "input": "读取材料 A", "budget": { "max_tokens": 4000, "max_cost_micros": 500000, "max_retries": 1 } },
+    { "id": "s2", "role": "reviewer", "depends_on": ["s1"], "input": "复核汇总", "budget": { "max_retries": 0 } }
+  ],
+  "constraints": { "max_parallel": 3, "privacy": "local", "deadline_secs": null },
+  "approval_policy": "on_high_risk",
+  "context_refs": []
+}
+```
+
+`validate` 规则：`code` 非空、`dag` 非空、子任务 `id` 非空唯一、无自依赖、依赖必须存在、无环（Kahn）、`budget` 拒绝 0 值上限；`role` 只允许 `planner|researcher|executor|reviewer`；`privacy` 为 `local|byok|cloud`；`approval_policy` 为 `on_high_risk|always|never`。
+
+## RESULT-BLOCK/v1
+
+```json
+{
+  "protocol_version": "v1",
+  "code": "s1",
+  "status": "done",
+  "summary": "...",
+  "artifacts": [],
+  "usage": { "tokens_in": 6, "tokens_out": 6, "cost_micros": 0, "elapsed_ms": 12 },
+  "error": null
+}
+```
+
+`status` 为 `done|failed|cancelled`。
+
+## EVENT/v1
+
+```json
+{
+  "protocol_version": "v1",
+  "seq": 1,
+  "ts_ms": 1798676298512,
+  "task_code": "task-20261231-0001",
+  "subtask_id": null,
+  "kind": "approval_requested",
+  "payload": {}
+}
+```
+
+`seq` 单调递增，写入 SQLite 审计账本；`audit_query` 支持 `after_seq` 增量拉取（`code` 为精确 `task_code` 过滤，不接受空串查全库）。桌面账本视图即按 `after_seq` 增量刷新。
+
+## MCP 壳（stdio JSON-RPC 2.0）
+
+启动：`nexus-server --mcp` 或 `nexus-server mcp`。stdout 只走协议帧，日志与提示走 stderr。
+
+工具清单（11 项）：
+
+| 工具 | 用途 |
+|---|---|
+| `task_run` | 提交并执行任务卡（阻塞至终态） |
+| `task_resume` | 从检查点续跑 |
+| `task_status` | 查询任务状态与子任务明细，返回 `{task:...}` |
+| `audit_query` | 审计流查询，返回 `{audit:...}` |
+| `tools_list` | 内置工具清单，返回 `{tools:...}` |
+| `tasks` | 任务列表 |
+| `task_cancel` | 取消任务 |
+| `approvals_pending` | 待决审批全量列表（唯一事实源） |
+| `usage_summary` | 全库用量/成本汇总 |
+| `config_get` / `config_set` | 读取/写入 `Config/model.toml` 标量（需重启生效） |
+
+非工具方法：`approval/respond {code, approved, reason?}` → `{ok:true}`，`code` 必填。
+上行通知：`{"jsonrpc":"2.0","method":"notifications/approval_request","params":{code,kind,task_code,subtask_id,risk,tool,detail}}`。`detail` 可能是字符串或对象（计划审批为对象）。
+
+`tools/call` 统一返回 `{content:[{type:"text",text:"<载荷JSON字符串>"}], isError}`，消费端须对 `text` 做二次 `JSON.parse`。
+
+## 桌面环回 HTTP 网关
+
+`apps/desktop/src-tauri/src/gateway.rs` 用 `std::net` 手写 HTTP/1.1，壳启动时生成随机 Bearer token 并通过 `WebviewWindowBuilder::initialization_script` 在页面加载前注入 `window.__NEXUS_GATEWAY__ = {"port": N, "token": "..."}`。
+
+| 端点 | 认证 | 说明 |
+|---|---|---|
+| `GET /healthz` | 无 | `{ok:true, kernel_alive:bool}` |
+| `GET /state` | Bearer | `{ok:true, kernel:{alive}, notifications:[...]}`；notifications 为 drain 语义（取走即清空） |
+| `POST /rpc` | Bearer | JSON-RPC 2.0 转发至常驻 `KernelSession`；响应 `id` 覆写为请求 `id`；网关级错误回 error 帧（-32700/-32600/-32000） |
+
+401（缺/错 token）、404（未知路径）、OPTIONS 204（CORS 白名单）。前端 `apps/web/src/api.ts` 与 `store.ts` 基于 `useSyncExternalStore` 轮询：`task_run` 会阻塞至终态，故 UI 采用 fire-and-forget 提交 + `task_status` 轮询推进 DAG；审批采用 `approvals_pending` 2s 全量兜底 + `/state` drain 通知即时增强，按 `code` 去重。
+
+## 本地 Web / 云端服务 HTTP 面（M2-B）
+
+`crates/nexus-server/src/serve.rs` 用 `std::net` 手写 HTTP/1.1（零新依赖），`nexus-server --serve`（默认 `127.0.0.1:17625`）与 `--cloud`（默认 `0.0.0.0:17626`）共用同一套 HTTP 壳与 `Engine`。非环回绑定强制 Bearer token；未指定 `--token` 时自动生成并输出到 stderr。`/healthz` 与 `OPTIONS` 免鉴权，其余端点缺/错 token 回 401。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/healthz` | GET | `{ok:true, kernel_alive:true, service:"local-web"\|"cloud"}` |
+| `/api/tasks` | GET / POST | 任务列表 / 提交 `TASK-CARD/v1`（202 `{ok, code, status:"accepted"}`） |
+| `/api/tasks/{code}` | GET | 任务状态与子任务明细（与 `status_json` 同形态） |
+| `/api/subtasks/{code}` | GET | 子任务列表 |
+| `/api/audit/{code}` | GET | `?after_seq=&kind=&limit=`，审计增量 |
+| `/api/usage` | GET | `?code=`，用量/成本汇总（与 MCP `usage_summary` 同口径） |
+| `/api/approvals/pending` | GET | 待决审批（ChannelGate 落库） |
+| `/api/approvals/respond` | POST | `{code, approved, reason?}` 答复审批 |
+| `/api/bundles` | GET / POST | `?code=` 导出 / 提交 `TASK-BUNDLE/v1` 导入 |
+| `/api/events/{code}` | GET | `?after_seq=`；将 `audit_log` 增量包装为 `EVENT/v1` SSE 帧（`id:` / `event: event` / `data:`），300ms 轮询 |
+| `/*` | GET | `--web-dir` 静态托管 SPA（路径回退 `index.html`，canonicalize 防目录穿越） |
+
+审批走 `ChannelGate` + `ApprovalDecisionSink`，启动时 `recover_pending_approvals()` 将遗留待决项按 fail-safe 结清为拒绝并补审计。

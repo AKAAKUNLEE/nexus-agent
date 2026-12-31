@@ -1,0 +1,8 @@
+# NexusAgent 模型配置。安全：勿在此写明文 key，一律用 api_key_env 引用环境变量。
+[local]
+enabled = true
+# 局域网 Strata 推理引擎（OpenAI 兼容 API，需 key 认证）
+base_url = "http://192.168.31.212:47832/v1"
+api_key_env = "STRATA_API_KEY"
+# 探测确认（2026-12-29）：Strata 当时唯一已加载模型
+model = "qwen4-35b-a3b-ud-q6_k_xl"

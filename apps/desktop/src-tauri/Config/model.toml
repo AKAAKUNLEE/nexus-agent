@@ -1,0 +1,5 @@
+# NexusAgent 本地模型配置模板（随发行包附带）
+# 修改后需重启应用生效；api_key 可填明文或使用 api_key_env 引用环境变量。
+[local]
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5:7b"

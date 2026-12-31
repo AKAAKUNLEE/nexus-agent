@@ -1,0 +1,34 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NexusAgent Desktop",
+  "version": "0.1.0",
+  "identifier": "com.nexusagent.desktop",
+  "build": {
+    "frontendDist": "../../web/dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm.cmd run --prefix ../web dev",
+    "beforeBuildCommand": "npm.cmd run --prefix ../web build"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": {
+      "binaries/nexus-server.exe": "nexus-server.exe",
+      "Config/model.toml": "Config/model.toml"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "nexus-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nexus-model = { path = "../nexus-model" }
+nexus-protocol = { path = "../nexus-protocol" }
+nexus-runtime = { path = "../nexus-runtime" }
+nexus-store = { path = "../nexus-store" }
+nexus-tools = { path = "../nexus-tools" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }

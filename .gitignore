@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+Data/
+*.db
+*.db-wal
+*.db-shm
+node_modules/
+dist/
+apps/desktop/src-tauri/gen/
+apps/web/node_modules/
+apps/web/dist/
+apps/desktop/src-tauri/binaries/*.exe
+apps/desktop/dist-portable/

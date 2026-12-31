@@ -1,0 +1,99 @@
+//! NexusAgent SQLite 仓储层（T2）：迁移、任务/步骤账本、检查点、审计账本。
+//!
+//! 设计要点：
+//! - `Store` 内部 `Mutex<Connection>`，`Send + Sync`，供 T3 调度器跨线程共享；
+//! - 单连接 + WAL 足够单机负载；锁中毒时恢复守卫继续使用（库本身仍可用）；
+//! - 任务卡/子任务直接复用 `nexus-protocol` 类型，serde_json 落库。
+
+mod approval_repo;
+mod audit;
+mod bundle;
+mod checkpoint;
+mod error;
+mod migrate;
+mod task_repo;
+
+pub use approval_repo::{
+    APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, ApprovalInput, ApprovalRow,
+};
+pub use audit::AuditEntry;
+pub use error::{Result, StoreError};
+pub use task_repo::{Session, SubTaskRow, TaskSummary};
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{Connection, params};
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    /// 打开（或创建）文件数据库：WAL + synchronous=NORMAL + 自动迁移。
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    /// 内存库（测试便捷入口；journal_mode 对内存库为 no-op）。
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let mut conn = conn;
+        migrate::run(&mut conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        // 锁中毒意味着某线程曾在持锁期间 panic；SQLite 连接本身仍可用，
+        // 恢复守卫继续服务，避免单点 panic 拖垮整个存储层。
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut conn)
+    }
+
+    pub fn journal_mode(&self) -> Result<String> {
+        self.with_conn(|c| Ok(c.query_row("PRAGMA journal_mode", [], |row| row.get(0))?))
+    }
+
+    pub fn user_version(&self) -> Result<i64> {
+        self.with_conn(|c| migrate::current_version(c))
+    }
+
+    /// 通用键值状态（upsert）。
+    pub fn put_kv(&self, key: &str, value: &str) -> Result<()> {
+        let now = now_ms();
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO kv(key, value, updated_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_ms = excluded.updated_ms",
+                params![key, value, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare("SELECT value FROM kv WHERE key = ?1")?;
+            let mut rows = stmt.query_map(params![key], |row| row.get::<_, String>(0))?;
+            match rows.next() {
+                Some(value) => Ok(Some(value?)),
+                None => Ok(None),
+            }
+        })
+    }
+}
+
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
