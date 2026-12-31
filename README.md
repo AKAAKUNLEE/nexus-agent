@@ -1,0 +1,98 @@
+# NexusAgent
+
+多智能体协作平台（M1 MVP 已完成，M2 四形态同源推进中）。一套 Rust 内核，独立协议与存储，不复用任何既有 Agent/MCP 代码或数据格式。
+
+> 策划案：`C:\Users\AKUNLEE\.codebuddy\plans\radiant-beacon-darwin-rQaomZIS.md`
+
+## 能力概览
+
+- **L0 编排**：`TASK-CARD/v1` DAG（仅数据依赖、Kahn 环检测）→ 并行调度（默认并发 3）→ 检查点 / 断点恢复 / 重试退避 / 取消与死锁连锁取消，`done` 不重跑。
+- **L1 智能体**：`planner|researcher|executor|reviewer` 四角色、上下文预算裁剪、计划与高风险操作审批门禁。
+- **L2 工具与插件**：5 个内置工具（`fs_read`、`fs_write`、`shell_exec`、`http_fetch`、`submit_result`）+ JSON-RPC stdio 独立插件宿主；`read/write/exec/network` 权限位与路径沙箱。
+- **L3 账本**：SQLite WAL，`EVENT/v1` 审计流、检查点、审批记录、用量与成本汇总。
+- **L4 模型路由**：本地 OpenAI 兼容端点 → BYOK → 平台兜底（默认关闭），SSE + function calling 归一化，失败降级与成本计量。
+- **跨形态任务包**：`TASK-BUNDLE/v1`（任务卡 + 状态 + 子任务结果 + 审计流）支持导出/导入/校验与语义指纹回放。
+
+## 形态与状态
+
+| 形态 | 状态 | 入口 |
+|---|---|---|
+| 便携桌面应用 | 已完成 | `NexusAgent Desktop.exe`（Tauri 壳 + React 控制台 + 常驻内核 + 环回 HTTP 网关） |
+| CLI + MCP Server | 已完成 | `nexus-server run|status|audit|tools|bundle`、`nexus-server --mcp` |
+| 本地 Web 服务 | 已完成 | `nexus-server --serve [--web-dir apps/web/dist]`（REST + EVENT/v1 SSE + SPA） |
+| 云端服务 | 同壳 beta | `nexus-server --cloud`（复用 `--serve` HTTP 壳，默认 `0.0.0.0` + 强制 Bearer token） |
+
+桌面壳、CLI/MCP、本地 Web 与云端共用同一个 `nexus-server` 内核；壳只管进程生命周期与传输，不实现编排。
+
+## 构建与测试
+
+```powershell
+# 工作区内核（目标目录须在容量充足的盘）
+$env:CARGO_TARGET_DIR = "D:\cargo-target\nexus-agent"
+cargo build --release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 前端与桌面壳（desktop crate 不在 workspace 内，需清空继承的 CARGO_TARGET_DIR）
+npm.cmd run --prefix apps/web run build
+Remove-Item Env:CARGO_TARGET_DIR
+cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
+```
+
+一键发行构建（release 内核 → sidecar → Tauri NSIS → 便携 zip）：
+
+```powershell
+& ".\apps\desktop\scripts\build-release.cmd"
+```
+
+产物：
+
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.1.0_x64-setup.exe`
+- `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
+
+## 快速使用
+
+### CLI
+
+```powershell
+.\nexus-server.exe --version
+.\nexus-server.exe tools
+.\nexus-server.exe run --card task.json [--workspace DIR] [--db PATH] [--config PATH] [--yes]
+.\nexus-server.exe status <TASK_CODE>
+.\nexus-server.exe audit <TASK_CODE> [--kind KIND] [--limit N]
+.\nexus-server.exe bundle export <TASK_CODE> [--out FILE] [--db PATH]
+.\nexus-server.exe bundle import <FILE> [--db PATH]
+.\nexus-server.exe bundle verify <FILE>
+```
+
+`run` 的 RESULT-BLOCK JSON 走 stdout，执行摘要与审批提示走 stderr；退出码 `0` 成功、`1` 任务未完成、`2` 用法/任务卡非法。`--yes` 自动放行审批（actor=`policy`），默认从 stdin 读一行确认，EOF/空行一律拒绝（fail-safe）。
+
+### MCP Server（stdio JSON-RPC 2.0）
+
+`nexus-server --mcp` 或 `nexus-server mcp`。提供 11 个工具：`task_run`、`task_resume`、`task_status`、`audit_query`、`tools_list`、`tasks`、`task_cancel`、`approvals_pending`、`usage_summary`、`config_get`、`config_set`；另有 `approval/respond {code, approved, reason?}` 与上行通知 `notifications/approval_request`。`tools/call` 结果为 `{content:[{type:"text",text:"<JSON>"}], isError}`，需对 `text` 二次解析。
+
+### 本地 Web 服务 / 云端服务
+
+```powershell
+.\nexus-server.exe --serve --port 17625 --web-dir ..\apps\web\dist --db Data\nexus.db
+.\nexus-server.exe --cloud --port 17626 --token <TOKEN> --db Data\nexus.db
+```
+
+默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz` 免鉴权；其余端点需 `Authorization: Bearer <token>`。
+
+HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。详见 [协议与网关契约](docs/protocol.md)。
+
+### 桌面壳
+
+注入 `window.__NEXUS_GATEWAY__ = {"port": N, "token": "..."}`；前端只访问环回 HTTP：`GET /healthz`（免 token）、`GET /state`（Bearer，通知 drain 语义）、`POST /rpc`（Bearer，JSON-RPC 2.0）。dev 固定端口 `17624`（Vite 代理），release 随机端口，`NEXUS_GATEWAY_PORT` 可覆盖。控制台四视图：任务图 / 审批 / 账本 / 设置。
+
+## 配置
+
+默认读取 cwd 下 `Config/model.toml`，`NEXUS_CONFIG` 可覆盖；内核二进制可由 `NEXUS_KERNEL_BIN` 覆盖。仓库根模板指向局域网 Strata 端点（`api_key_env = "STRATA_API_KEY"`）；发行包模板指向本机 Ollama（`http://127.0.0.1:11434/v1`）。`api_key` 在日志与 `config_get` 中一律掩码；修改后需重启内核生效。
+
+## 文档与验收
+
+- [协议与网关契约](docs/protocol.md)
+- [权限、沙箱与审批模型](docs/security.md)
+- [M1 端到端验收清单](docs/M1-acceptance.md)
+- [M2 四形态同源与云端 beta 验收](docs/M2-acceptance.md)
