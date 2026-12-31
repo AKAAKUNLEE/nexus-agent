@@ -17,6 +17,7 @@
 - **订阅生命周期与管理后台（M3-C）**：schema v5 `subscriptions` / `billing_events`，`trial|active|past_due|canceled` 状态机、欠费/取消自动降级 `free` 配额、续费与转化/流失指标，以及 `/admin` 零构建单页云端管理后台。
 - **生产化加固（M3-D）**：订阅到期自动结算（启动/60s 节流/显式端点）、UTF-8 BOM 账单 CSV 导出、按租户令牌桶限流（`429 + Retry-After`，`--rate-limit-per-min` 可调）、`/api/admin/health` 运行态诊断与 `/healthz` `schema_version`。
 - **安全与可运维性（M4，schema v6）**：令牌有效期与原子轮换（`--token-ttl-days`、`POST /api/admin/tokens/rotate`）、管理操作审计（`GET /api/admin/audit`）、SQLite 在线备份与恢复（`nexus-server backup|restore`）。
+- **可观测性与数据保留（M5）**：Prometheus `/metrics`、全请求 `X-Request-Id` 追踪、最近请求环形缓冲诊断（`GET /api/admin/requests`）、数据保留清理 CLI（`nexus-server gc`）。
 
 ## 形态与状态
 
@@ -52,7 +53,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 产物：
 
-- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.5.0_x64-setup.exe`
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.6.0_x64-setup.exe`
 - `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
 
 ## 快速使用
@@ -70,6 +71,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 .\nexus-server.exe bundle verify <FILE>
 .\nexus-server.exe backup --out snapshot.db [--db Data\nexus.db]
 .\nexus-server.exe restore --from snapshot.db [--db Data\nexus.db]
+.\nexus-server.exe gc --older-than-days 30 --dry-run [--include-audit] [--include-billing] [--db Data\nexus.db]
 ```
 
 `run` 的 RESULT-BLOCK JSON 走 stdout，执行摘要与审批提示走 stderr；退出码 `0` 成功、`1` 任务未完成、`2` 用法/任务卡非法。`--yes` 自动放行审批（actor=`policy`），默认从 stdin 读一行确认，EOF/空行一律拒绝（fail-safe）。
@@ -87,9 +89,9 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 .\nexus-server.exe --cloud --multi-tenant --rate-limit-per-min 300 --token-ttl-days 30 --port 17626 --db Data\nexus.db
 ```
 
-默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz`（含 `schema_version`，当前 6）与 `OPTIONS` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。加 `--web-dir ..\apps\web\dist` 后浏览器访问 `/admin` 即进入云端管理后台（指标、订阅、账单 CSV 导出、事件、租户令牌与轮换、操作审计、运行态诊断），输入 owner/admin 令牌即可操作。
+默认 `--serve` 绑 `127.0.0.1:17625`（免 token）；`--cloud` 绑 `0.0.0.0:17626`，非环回绑定强制 Bearer token，未显式指定则自动生成并打印到 stderr。`/healthz`（含 `schema_version`，当前 6）与 `OPTIONS` 免鉴权；其余端点需 `Authorization: Bearer <token>`。加 `--multi-tenant` 后改用用户级 `nt_...` 令牌并启用租户隔离：首次启动打印一次性 owner 引导令牌，管理面见 [协议与网关契约](docs/protocol.md) 与 [M3-A 验收](docs/M3-acceptance.md)。加 `--web-dir ..\apps\web\dist` 后浏览器访问 `/admin` 即进入云端管理后台（指标、订阅、账单 CSV 导出、事件、租户令牌与轮换、操作审计、请求诊断与 Prometheus 指标拉取、运行态诊断），输入 owner/admin 令牌即可操作。
 
-HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）；管理面含 `POST /api/admin/subscriptions/settle`（到期结算）、`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=`（UTF-8 BOM CSV）、`GET /api/admin/health`（运行态诊断）、`POST /api/admin/tokens/rotate`（令牌轮换）、`GET /api/admin/audit`（管理操作审计）与 `GET /api/admin/metrics`。超限回 `402`（配额）或 `429 + Retry-After`（租户限流）；过期/撤销令牌回 `401`。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。详见 [协议与网关契约](docs/protocol.md)。
+HTTP 面：`GET /api/tasks`、`POST /api/tasks`（提交任务卡，202）、`GET /api/tasks/{code}`、`GET /api/subtasks/{code}`、`GET /api/audit/{code}?after_seq=&kind=&limit=`、`GET /api/usage?code=`、`GET/POST /api/approvals/pending|respond`、`GET/POST /api/bundles`、`GET /api/events/{code}?after_seq=`（EVENT/v1 SSE）；管理面含 `POST /api/admin/subscriptions/settle`（到期结算）、`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=`（UTF-8 BOM CSV）、`GET /api/admin/health`（运行态诊断）、`POST /api/admin/tokens/rotate`（令牌轮换）、`GET /api/admin/audit`（管理操作审计）、`GET /api/admin/requests`（最近请求诊断）与 `GET /api/admin/metrics`；监控面含 `GET /metrics`（Prometheus 文本，owner/admin 不限流）。所有响应携带 `X-Request-Id`。超限回 `402`（配额）或 `429 + Retry-After`（租户限流）；过期/撤销令牌回 `401`。`--web-dir` 开启 SPA 静态托管（含路径回退与目录穿越防护）。详见 [协议与网关契约](docs/protocol.md)。
 
 ### 桌面壳
 

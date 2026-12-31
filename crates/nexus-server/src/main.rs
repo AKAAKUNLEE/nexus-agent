@@ -28,7 +28,7 @@ fn main() {
         Some("--cloud") | Some("cloud") => {
             std::process::exit(serve::dispatch(&args[1..], "cloud"));
         }
-        Some("backup") | Some("restore") => {
+        Some("backup") | Some("restore") | Some("gc") => {
             std::process::exit(backup::dispatch(&args));
         }
         _ => std::process::exit(cli::dispatch(&args)),

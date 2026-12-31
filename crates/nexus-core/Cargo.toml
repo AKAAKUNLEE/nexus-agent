@@ -1,10 +1,10 @@
 [package]
 name = "nexus-core"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
-nexus-protocol = { path = "../nexus-protocol", version = "0.5.0" }
-nexus-store = { path = "../nexus-store", version = "0.5.0" }
+nexus-protocol = { path = "../nexus-protocol", version = "0.6.0" }
+nexus-store = { path = "../nexus-store", version = "0.6.0" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

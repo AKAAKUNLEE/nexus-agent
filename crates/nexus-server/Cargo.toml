@@ -1,6 +1,6 @@
 [package]
 name = "nexus-server"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,7 @@ nexus-protocol = { path = "../nexus-protocol" }
 nexus-runtime = { path = "../nexus-runtime" }
 nexus-store = { path = "../nexus-store" }
 nexus-tools = { path = "../nexus-tools" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }

@@ -9,14 +9,14 @@
 //! 未显式指定时自动生成并输出到 stderr；`/healthz` 免鉴权。
 //! 审批走 ChannelGate（待决落库 + 审计），UI 经 `/api/approvals/*` 答复。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nexus_protocol::{Event, PROTOCOL_VERSION, TaskBundle, TaskCard, bundle_fingerprint, validate};
 use nexus_runtime::{ApprovalDecision, ApprovalDecisionSink, Runtime};
@@ -25,6 +25,7 @@ use nexus_store::{
     EVENT_RENEWED, EVENT_TRIAL_STARTED, ROLE_OWNER, Store, SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE,
     SUB_TRIAL, Subscription, default_price_micros, utc_day_month, valid_status,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::cli::status_json;
@@ -37,6 +38,39 @@ const SETTLE_INTERVAL_MS: i64 = 60_000;
 const DEFAULT_RATE_LIMIT_PER_MIN: i64 = 600;
 /// 新签发令牌默认有效期天数（0 表示永不过期）。
 const DEFAULT_TOKEN_TTL_DAYS: i64 = 90;
+/// 最近请求环形缓冲容量。
+const MAX_RECENT_REQUESTS: usize = 500;
+
+/// 每连接线程的请求上下文，供 `X-Request-Id` 响应头、审计关联与请求诊断共用。
+#[derive(Debug, Default, Clone)]
+struct RequestCtx {
+    id: String,
+    status: u16,
+    tenant: String,
+    username: String,
+    limited: bool,
+}
+
+thread_local! {
+    static REQUEST_CTX: std::cell::RefCell<RequestCtx> = std::cell::RefCell::new(RequestCtx::default());
+}
+
+fn with_request_ctx<T>(f: impl FnOnce(&mut RequestCtx) -> T) -> T {
+    REQUEST_CTX.with(|c| f(&mut c.borrow_mut()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RequestRecord {
+    request_id: String,
+    ts_ms: i64,
+    method: String,
+    path: String,
+    status: u16,
+    duration_ms: i64,
+    tenant_id: String,
+    username: String,
+    limited: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -76,6 +110,9 @@ struct Server {
     buckets: Mutex<HashMap<String, TokenBucket>>,
     requests_total: AtomicI64,
     requests_limited: AtomicI64,
+    request_seq: AtomicU64,
+    status_counts: Mutex<BTreeMap<String, u64>>,
+    recent_requests: Mutex<VecDeque<RequestRecord>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -246,6 +283,9 @@ pub fn spawn(options: ServeOptions) -> Result<RunningServer, String> {
         buckets: Mutex::new(HashMap::new()),
         requests_total: AtomicI64::new(0),
         requests_limited: AtomicI64::new(0),
+        request_seq: AtomicU64::new(0),
+        status_counts: Mutex::new(BTreeMap::new()),
+        recent_requests: Mutex::new(VecDeque::with_capacity(MAX_RECENT_REQUESTS)),
         stop: Arc::clone(&stop),
     });
     let stop_thread = Arc::clone(&stop);
@@ -390,6 +430,22 @@ fn random_token() -> String {
     format!("{:016x}{:016x}", seed, pid.wrapping_mul(0x9e3779b97f4a7c15))
 }
 
+/// 仅保留可用于 HTTP 头与日志的 ASCII 安全字符，防响应头注入。
+fn sanitize_header_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars().take(64) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Prometheus 标签值转义。
+fn metric_label(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
 // ---------------------------------------------------------------------------
 // HTTP/1.1 解析与响应
 // ---------------------------------------------------------------------------
@@ -515,8 +571,15 @@ fn write_response_with(
         500 => "Internal Server Error",
         _ => "Unknown",
     };
+    with_request_ctx(|ctx| ctx.status = status);
+    let request_id = with_request_ctx(|ctx| ctx.id.clone());
+    let rid_header = if request_id.is_empty() {
+        String::new()
+    } else {
+        format!("X-Request-Id: {}\r\n", sanitize_header_value(&request_id))
+    };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization,Content-Type\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\n{extra_headers}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization,Content-Type,X-Request-Id\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\n{rid_header}{extra_headers}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -699,17 +762,78 @@ impl Server {
         }
     }
 
+    /// 生成或沿用请求追踪 ID（仅接收安全 ASCII 字符，防响应头注入）。
+    fn next_request_id(&self, incoming: Option<&str>) -> String {
+        let clean = incoming.map(sanitize_header_value).unwrap_or_default();
+        if !clean.is_empty() {
+            return clean;
+        }
+        let seq = self.request_seq.fetch_add(1, Ordering::Relaxed);
+        let seed = now_ms() as u64;
+        format!("req_{seed:016x}{seq:016x}")
+    }
+
+    fn record_request(
+        &self,
+        req: &Request,
+        ctx: &RequestCtx,
+        ts_ms: i64,
+        duration_ms: i64,
+    ) {
+        if ctx.status == 0 {
+            return;
+        }
+        let key = (ctx.status / 100).to_string();
+        {
+            let mut counts = self.status_counts.lock().unwrap_or_else(|e| e.into_inner());
+            *counts.entry(key).or_insert(0) += 1;
+        }
+        let record = RequestRecord {
+            request_id: ctx.id.clone(),
+            ts_ms,
+            method: req.method.clone(),
+            path: req.path.clone(),
+            status: ctx.status,
+            duration_ms,
+            tenant_id: ctx.tenant.clone(),
+            username: ctx.username.clone(),
+            limited: ctx.limited,
+        };
+        let mut recent = self.recent_requests.lock().unwrap_or_else(|e| e.into_inner());
+        if recent.len() >= MAX_RECENT_REQUESTS {
+            recent.pop_front();
+        }
+        recent.push_back(record);
+    }
+
     fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
+        let started = Instant::now();
+        let ts_ms = now_ms();
         let Some(req) = read_request(&mut stream) else {
             return Ok(());
         };
+        let request_id = self.next_request_id(req.header("x-request-id"));
+        with_request_ctx(|ctx| {
+            ctx.id = request_id.clone();
+            ctx.status = 0;
+            ctx.tenant = String::new();
+            ctx.username = String::new();
+            ctx.limited = false;
+        });
+        let result = self.dispatch_request(&mut stream, &req);
+        let ctx = with_request_ctx(|ctx| ctx.clone());
+        self.record_request(&req, &ctx, ts_ms, started.elapsed().as_millis() as i64);
+        result
+    }
+
+    fn dispatch_request(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
         if req.method == "OPTIONS" {
-            return write_response(&mut stream, 204, "text/plain", &[]);
+            return write_response(stream, 204, "text/plain", &[]);
         }
         self.maybe_settle_due();
         if req.path == "/healthz" {
             return write_json(
-                &mut stream,
+                stream,
                 200,
                 &json!({
                     "ok": true,
@@ -721,37 +845,47 @@ impl Server {
         }
         // 管理后台静态壳免鉴权（页面本身不含数据，所有 /api/admin/* 仍需 Bearer token）
         if (req.path == "/admin" || req.path == "/admin/") && self.web_dir.is_some() {
-            return self.handle_static(&mut stream, &req);
+            return self.handle_static(stream, req);
         }
-        let principal = match self.principal(&req) {
+        let principal = match self.principal(req) {
             Ok(Some(p)) => p,
-            Ok(None) => return json_error(&mut stream, 401, "missing or invalid bearer token"),
-            Err(e) => return json_error(&mut stream, 500, &e),
+            Ok(None) => return json_error(stream, 401, "missing or invalid bearer token"),
+            Err(e) => return json_error(stream, 500, &e),
         };
-        if req.path.starts_with("/api/admin/") && !principal.is_admin() {
-            return json_error(&mut stream, 403, "admin role required");
+        with_request_ctx(|ctx| {
+            ctx.tenant = principal.tenant_id.clone();
+            ctx.username = principal.username.clone();
+        });
+        if (req.path.starts_with("/api/admin/") || req.path == "/metrics") && !principal.is_admin() {
+            return json_error(stream, 403, "admin role required");
         }
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         // 诊断端点始终可用，便于限流时排查运行态。
         if req.path != "/api/admin/health"
+            && req.path != "/api/admin/requests"
+            && req.path != "/metrics"
             && let Some(retry) = self.rate_limited(&principal.tenant_id)
         {
             self.requests_limited.fetch_add(1, Ordering::Relaxed);
+            with_request_ctx(|ctx| ctx.limited = true);
             let extra = format!("Retry-After: {retry}\r\n");
             let body = serde_json::to_vec(&json!({"ok": false, "error": "tenant rate limit exceeded"}))
                 .unwrap_or_default();
             return write_response_with(
-                &mut stream,
+                stream,
                 429,
                 "application/json; charset=utf-8",
                 &body,
                 &extra,
             );
         }
-        if req.path.starts_with("/api/") {
-            return self.handle_api(&mut stream, &req, &principal);
+        if req.path == "/metrics" {
+            return self.metrics_text(stream);
         }
-        self.handle_static(&mut stream, &req)
+        if req.path.starts_with("/api/") {
+            return self.handle_api(stream, req, &principal);
+        }
+        self.handle_static(stream, req)
     }
 
     fn handle_static(&self, stream: &mut TcpStream, req: &Request) -> std::io::Result<()> {
@@ -983,6 +1117,7 @@ impl Server {
             ("GET", "/api/admin/billing") => self.admin_billing(stream, req, principal),
             ("GET", "/api/admin/billing/export") => self.admin_billing_export(stream, req, principal),
             ("GET", "/api/admin/health") => self.admin_health(stream),
+            ("GET", "/api/admin/requests") => self.admin_requests(stream, req, principal),
             // ---------- M3-C 订阅生命周期与转化指标 ----------
             ("GET", "/api/admin/subscriptions") => {
                 match self.admin_scope_tenant(req, principal) {
@@ -1437,8 +1572,15 @@ impl Server {
         action: &str,
         target_type: &str,
         target_id: &str,
-        detail: Value,
+        mut detail: Value,
     ) {
+        // 关联 HTTP 请求追踪 ID，便于从审计反查请求诊断缓冲。
+        let rid = with_request_ctx(|ctx| ctx.id.clone());
+        if !rid.is_empty()
+            && let Some(obj) = detail.as_object_mut()
+        {
+            obj.insert("request_id".into(), json!(rid));
+        }
         if let Err(e) = self.store.record_admin_audit(
             principal,
             tenant_id,
@@ -1737,11 +1879,115 @@ impl Server {
         }
     }
 
+    /// M5-A：Prometheus 文本指标（需 owner/admin Bearer 令牌；不受租户限流影响）。
+    fn metrics_text(&self, stream: &mut TcpStream) -> std::io::Result<()> {
+        let now = now_ms();
+        let schema_version = self.store.user_version().unwrap_or(0);
+        let tenants_total = self.store.list_tenants().map(|t| t.len()).unwrap_or(0);
+        let tokens = self.store.list_tokens(None).unwrap_or_default();
+        let active_tokens = tokens.iter().filter(|t| t.revoked_ms.is_none()).count();
+        let expired_tokens = tokens
+            .iter()
+            .filter(|t| t.expires_ms.is_some_and(|end| end <= now))
+            .count();
+        let audit_total = self.store.admin_audit_count(None).unwrap_or(0);
+        let (day, _) = utc_day_month();
+        let usage = self.store.usage_window_all(&day).unwrap_or_default();
+        let subscriptions = self.store.metrics_snapshot().ok();
+        let status_counts = self.status_counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let recent_len = self.recent_requests.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+        let mut out = String::new();
+        out.push_str("# HELP nexus_server_info Server identity and schema version.\n");
+        out.push_str("# TYPE nexus_server_info gauge\n");
+        out.push_str(&format!(
+            "nexus_server_info{{service=\"{}\",schema_version=\"{schema_version}\"}} 1\n",
+            metric_label(self.service)
+        ));
+        for (help, name, value) in [
+            ("Uptime in milliseconds.", "nexus_server_uptime_ms", (now - self.started_ms).max(0)),
+            ("Authorized requests processed.", "nexus_server_requests_total", self.requests_total.load(Ordering::Relaxed)),
+            ("Requests rejected by tenant rate limiter.", "nexus_server_requests_limited_total", self.requests_limited.load(Ordering::Relaxed)),
+            ("Due subscriptions settled since boot.", "nexus_server_settled_subscriptions_total", self.settled_total.load(Ordering::Relaxed)),
+            ("Configured per-tenant rate limit.", "nexus_server_rate_limit_per_min", self.rate_limit_per_min),
+            ("Total tenants.", "nexus_server_tenants_total", tenants_total as i64),
+            ("Total API tokens.", "nexus_server_tokens_total", tokens.len() as i64),
+            ("Active API tokens.", "nexus_server_tokens_active", active_tokens as i64),
+            ("Expired API tokens.", "nexus_server_tokens_expired", expired_tokens as i64),
+            ("Admin audit entries.", "nexus_server_admin_audit_total", audit_total),
+            ("Recent request ring buffer length.", "nexus_server_recent_requests", recent_len as i64),
+            ("Tasks recorded today.", "nexus_server_usage_tasks_today", usage.tasks),
+            ("Tokens in recorded today.", "nexus_server_usage_tokens_in_today", usage.tokens_in),
+            ("Tokens out recorded today.", "nexus_server_usage_tokens_out_today", usage.tokens_out),
+            ("Cost micros recorded today.", "nexus_server_usage_cost_micros_today", usage.cost_micros),
+        ] {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"));
+        }
+        out.push_str("# HELP nexus_server_http_requests_total Requests by HTTP status class.\n");
+        out.push_str("# TYPE nexus_server_http_requests_total counter\n");
+        for (class, count) in &status_counts {
+            out.push_str(&format!(
+                "nexus_server_http_requests_total{{status=\"{class}xx\"}} {count}\n"
+            ));
+        }
+        if let Some(subs) = subscriptions {
+            out.push_str("# HELP nexus_server_subscriptions Subscriptions by status.\n");
+            out.push_str("# TYPE nexus_server_subscriptions gauge\n");
+            for (status, count) in [
+                ("trial", subs.trial),
+                ("active", subs.active),
+                ("past_due", subs.past_due),
+                ("canceled", subs.canceled),
+            ] {
+                out.push_str(&format!("nexus_server_subscriptions{{status=\"{status}\"}} {count}\n"));
+            }
+        }
+        write_response(stream, 200, "text/plain; version=0.0.4; charset=utf-8", out.as_bytes())
+    }
+
+    /// M5-B：最近请求环形缓冲诊断（owner 全平台，admin 本租户；限流时仍可用）。
+    fn admin_requests(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let tenant_id = match self.admin_scope_tenant(req, principal) {
+            Ok(t) => t,
+            Err(msg) => return json_error(stream, 403, msg),
+        };
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100)
+            .clamp(1, MAX_RECENT_REQUESTS);
+        let status = req.query("status").and_then(|v| v.parse::<u16>().ok());
+        let recent = self.recent_requests.lock().unwrap_or_else(|e| e.into_inner());
+        let entries: Vec<&RequestRecord> = recent
+            .iter()
+            .rev()
+            .filter(|r| tenant_id.is_none() || r.tenant_id == tenant_id.unwrap_or(""))
+            .filter(|r| status.is_none() || r.status == status.unwrap_or(0))
+            .take(limit)
+            .collect();
+        write_json(
+            stream,
+            200,
+            &json!({"count": entries.len(), "buffer_capacity": MAX_RECENT_REQUESTS, "entries": entries}),
+        )
+    }
+
     /// M3-D3：运行态诊断（鉴权后可用；限流时不拦截，便于排查）。
     fn admin_health(&self, stream: &mut TcpStream) -> std::io::Result<()> {
         let now = now_ms();
         let tenants_total = self.store.list_tenants().map(|t| t.len() as i64).unwrap_or(0);
         let subscriptions = self.store.metrics_snapshot().ok();
+        let status_counts = self.status_counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let recent_requests = self
+            .recent_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
         write_json(
             stream,
             200,
@@ -1756,6 +2002,8 @@ impl Server {
                 "token_ttl_days": self.token_ttl_days,
                 "requests_total": self.requests_total.load(Ordering::Relaxed),
                 "requests_limited": self.requests_limited.load(Ordering::Relaxed),
+                "status_counts": status_counts,
+                "recent_requests": recent_requests,
                 "settled_total": self.settled_total.load(Ordering::Relaxed),
                 "last_settle_ms": self.last_settle_ms.load(Ordering::Relaxed),
                 "tenants_total": tenants_total,
@@ -1889,8 +2137,14 @@ impl Server {
     /// SSE 事件流：把 `audit_log` 增量包装为 EVENT/v1 帧推送。客户端断开即退出。
     fn stream_events(&self, stream: &mut TcpStream, code: &str, mut after: i64) -> std::io::Result<()> {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let rid = with_request_ctx(|ctx| ctx.id.clone());
+        let rid_header = if rid.is_empty() {
+            String::new()
+        } else {
+            format!("X-Request-Id: {}\r\n", sanitize_header_value(&rid))
+        };
         stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n{rid_header}\r\n").as_bytes(),
         )?;
         stream.flush()?;
         let store = self.store.as_ref();

@@ -13,6 +13,7 @@ mod billing_repo;
 mod bundle;
 mod checkpoint;
 mod error;
+mod gc_repo;
 mod migrate;
 mod subscription_repo;
 mod task_repo;
@@ -29,6 +30,7 @@ pub use billing_repo::{
     utc_day_month,
 };
 pub use error::{Result, StoreError};
+pub use gc_repo::{GcOptions, GcReport};
 pub use subscription_repo::{
     DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED, EVENT_RENEWAL_DUE,
     EVENT_RENEWED, EVENT_TRIAL_EXPIRED, EVENT_TRIAL_STARTED, MetricsSnapshot, SettlementReport,

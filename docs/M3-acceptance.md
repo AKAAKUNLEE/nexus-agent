@@ -72,3 +72,13 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 22 | SQLite 在线备份/恢复（WAL 安全、完整性校验、CLI JSON 报告） | 通过 | `backup_repo.rs::online_backup_and_restore_roundtrip`、`tests/m4_security.rs::online_backup_and_restore_cli_while_server_running` |
 
 运维提示：`--token-ttl-days 0` 关闭令牌自动过期；`nexus-server backup --out snapshot.db` 可在服务运行中生成一致性单文件快照，`restore --from snapshot.db` 可在线恢复。管理后台 `/admin` 新增「操作审计」页与令牌「轮换」按钮。
+
+## M5 可观测性与数据保留（v0.6.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 23 | `GET /metrics` Prometheus 文本端点（owner/admin、不限流、含进程/请求/限流/订阅/用量/schema 指标）与 `X-Request-Id` 请求追踪（含恶意头净化、审计详情关联） | 通过 | `serve.rs::metrics_text`、`tests/m5_observability.rs::metrics_endpoint_auth_and_request_tracing` |
+| 24 | 最近请求环形缓冲（容量 500）与 `GET /api/admin/requests`（按角色/租户/状态码查询，429 限流诊断，不受限流影响） | 通过 | `serve.rs::admin_requests`、`tests/m5_observability.rs::recent_requests_scope_status_filter_and_rate_limit_diagnostics` |
+| 25 | `Store::gc_expired` 与 `nexus-server gc`：dry-run、默认仅运行态数据、审计/计费显式 opt-in、租户与待决审批永不删除 | 通过 | `gc_repo.rs::gc_respects_dry_run_and_opt_in_tables`、`tests/m5_observability.rs::gc_cli_dry_run_and_opt_in_tables` |
+
+运维提示：`GET /metrics` 可直接接入 Prometheus 抓取；`/api/admin/requests` 与操作审计通过 `X-Request-Id` 关联定位限流与鉴权问题。定期执行 `nexus-server gc --older-than-days 30 --dry-run` 评估回收量，确认后再执行实际清理；合规/财务账本需显式带 `--include-audit` / `--include-billing`。管理后台 `/admin` 新增「请求诊断」页与 Prometheus 指标拉取按钮。

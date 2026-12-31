@@ -24,7 +24,7 @@ pub struct PlanQuota {
     pub max_cost_micros_per_month: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct UsageWindow {
     pub tasks: i64,
     pub calls: i64,
@@ -167,6 +167,28 @@ impl Store {
                         COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0), COALESCE(SUM(cost_micros), 0)
                  FROM tenant_usage_daily WHERE tenant_id = ?1 AND day LIKE ?2",
                 params![tenant_id, format!("{day_prefix}%")],
+                |r| {
+                    Ok(UsageWindow {
+                        tasks: r.get(0)?,
+                        calls: r.get(1)?,
+                        tokens_in: r.get(2)?,
+                        tokens_out: r.get(3)?,
+                        cost_micros: r.get(4)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    /// 全平台按日期前缀聚合用量（Prometheus 指标用）。
+    pub fn usage_window_all(&self, day_prefix: &str) -> Result<UsageWindow> {
+        self.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*), COUNT(*),
+                        COALESCE(SUM(tokens_in), 0), COALESCE(SUM(tokens_out), 0), COALESCE(SUM(cost_micros), 0)
+                 FROM tenant_usage_daily WHERE day LIKE ?1",
+                params![format!("{day_prefix}%")],
                 |r| {
                     Ok(UsageWindow {
                         tasks: r.get(0)?,

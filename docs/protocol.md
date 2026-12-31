@@ -178,7 +178,7 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
 - **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
 - **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
-- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 新增 `schema_version` 字段（当前 6）。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 新增 `schema_version` 字段（当前 6）。
 
 ### 安全与可运维性（M4，schema v6）
 
@@ -190,3 +190,15 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 |---|---|---|
 | `/api/admin/tokens/rotate` | POST | 原子轮换令牌（`id`、可选 `ttl_days`），旧令牌立即失效，返回 `token` 与一次性 `raw_token` |
 | `/api/admin/audit` | GET | 管理操作审计查询（`tenant_id`、`action`、`before_seq`、`limit`） |
+
+### 可观测性与数据保留（M5）
+
+- **Prometheus 指标**：`GET /metrics` 返回 Prometheus 文本（`text/plain; version=0.0.4; charset=utf-8`），需 owner/admin Bearer 令牌，且不受租户限流影响。指标含 `nexus_server_info{service,schema_version}`、`nexus_server_uptime_ms`、`nexus_server_requests_total`、`nexus_server_requests_limited_total`、`nexus_server_settled_subscriptions_total`、`nexus_server_rate_limit_per_min`、`nexus_server_tenants_total`、`nexus_server_tokens_total|active|expired`、`nexus_server_admin_audit_total`、`nexus_server_recent_requests`、`nexus_server_usage_*_today`、`nexus_server_http_requests_total{status="Nxx"}` 与 `nexus_server_subscriptions{status="..."}`。
+- **请求追踪**：每个 HTTP 请求生成（或沿用安全 ASCII 的入站）`X-Request-Id`，注入响应头、`Access-Control-Allow-Headers`、管理审计 `detail.request_id` 与最近请求缓冲；非法字符截断，防止响应头注入。
+- **最近请求诊断**：服务内环形缓冲容量 500，`GET /api/admin/requests?tenant_id=&status=&limit=` 按 seq 倒序返回 `request_id`、`ts_ms`、`method`、`path`、`status`、`duration_ms`、`tenant_id`、`username`、`limited`；owner 可跨租户，普通 admin 仅限本租户；诊断端点不受限流影响，便于 429 排查。
+- **数据保留清理**：`nexus-server gc --older-than-days N [--dry-run] [--include-audit] [--include-billing] [--db PATH]` 输出单行 JSON 报告（含 `cutoff_ms`、`deleted`、`total_deleted`）。默认仅清理 `checkpoints` 与已决 `approvals`（`status != 'pending'` 且 `decided_ms < cutoff`）；`--include-audit` 额外清理 `audit_log` / `admin_audit`，`--include-billing` 额外清理 `tenant_usage_daily` / `billing_events`；租户、用户、令牌、订阅、任务账本与待决审批永不清理。`--dry-run` 仅统计不删除。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/metrics` | GET | Prometheus 文本指标（owner/admin，不限流） |
+| `/api/admin/requests` | GET | 最近请求环形缓冲查询（`tenant_id`、`status`、`limit`） |
