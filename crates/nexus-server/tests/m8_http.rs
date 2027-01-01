@@ -14,8 +14,9 @@ use common::{MockResponse, MockServer, TempWorkspace, write_config};
 use nexus_server::engine::EngineOptions;
 use nexus_server::serve::{ServeOptions, spawn};
 use nexus_store::{
-    AgentFeedbackInput, FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, MEMORY_SCOPE_TENANT,
-    ROLE_MEMBER, ROLE_OWNER, Store,
+    AgentCaseInput, AgentFeedbackInput, CASE_OUTCOME_SUCCESS, CASE_SCOPE_TENANT,
+    FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, MEMORY_SCOPE_TENANT, ROLE_MEMBER,
+    ROLE_OWNER, Store,
 };
 use serde_json::{Value, json};
 
@@ -335,5 +336,50 @@ fn m10_http_feedback_ledger_tenant_isolation() {
     );
     assert_eq!(filtered["count"], 1);
     let (status, _) = http(port, "GET", "/api/feedback", None, None);
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn m11_http_case_ledger_tenant_isolation() {
+    let (_ws, db, port, _model) = setup("m11-http");
+    let owner_a = token_for(&db, "Acme", ROLE_OWNER);
+    let owner_b = token_for(&db, "Beta", ROLE_OWNER);
+    let store = Store::open(&db).unwrap();
+    let tenants = store.list_tenants().unwrap();
+    let id_a = tenants.iter().find(|t| t.name == "Acme").unwrap().id.clone();
+    let id_b = tenants.iter().find(|t| t.name == "Beta").unwrap().id.clone();
+    for (tenant_id, suffix) in [(&id_a, "a"), (&id_b, "b")] {
+        store
+            .save_agent_case(AgentCaseInput {
+                id: format!("case-{suffix}"),
+                goal: format!("检查服务健康-{suffix}"),
+                tags: vec!["健康".into()],
+                outcome: CASE_OUTCOME_SUCCESS.into(),
+                clarifications: vec!["验收标准是什么？".into()],
+                assumptions: vec!["按最小交付执行".into()],
+                dag_pattern: json!([{"id": "research", "role": "researcher"}]),
+                lesson: "先只读诊断".into(),
+                scope: CASE_SCOPE_TENANT.into(),
+                tenant_id: tenant_id.clone(),
+            })
+            .unwrap();
+    }
+
+    let (status, list_a) = http(port, "GET", "/api/cases?limit=50", Some(&owner_a), None);
+    assert_eq!(status, 200, "body={list_a}");
+    assert_eq!(list_a["count"], 1);
+    assert_eq!(list_a["cases"][0]["id"], "case-a");
+    let (_, list_b) = http(port, "GET", "/api/cases?limit=50", Some(&owner_b), None);
+    assert_eq!(list_b["count"], 1);
+    assert_eq!(list_b["cases"][0]["id"], "case-b");
+    let (_, filtered) = http(
+        port,
+        "GET",
+        "/api/cases?outcome=failure",
+        Some(&owner_a),
+        None,
+    );
+    assert_eq!(filtered["count"], 0);
+    let (status, _) = http(port, "GET", "/api/cases", None, None);
     assert_eq!(status, 401);
 }

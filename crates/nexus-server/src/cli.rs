@@ -63,6 +63,7 @@ pub fn dispatch(args: &[String]) -> i32 {
         "templates" => cmd_templates(&parsed),
         "template" => cmd_template(&parsed),
         "feedback" => cmd_feedback(&parsed),
+        "cases" => cmd_cases(&parsed),
         other => {
             eprintln!("unknown command: {other}");
             usage();
@@ -585,6 +586,14 @@ fn cmd_adaptive(parsed: &Parsed) -> i32 {
                 "skills_distilled": outcome.skills_distilled.iter().map(|s| json!({
                     "id": s.id, "name": s.name, "enabled": s.enabled, "approval_required": s.approval_required
                 })).collect::<Vec<_>>(),
+                "clarifications": outcome.clarifications.iter().map(|c| json!({
+                    "question": c.question, "assumption": c.assumption
+                })).collect::<Vec<_>>(),
+                "cases_distilled": outcome.cases_distilled.iter().map(|c| json!({
+                    "id": c.id, "outcome": c.outcome, "score": c.score, "hits": c.hits
+                })).collect::<Vec<_>>(),
+                "reflections": outcome.reflections.len(),
+                "feedback": outcome.feedback.len(),
                 "result": outcome.runs.last().map(|r| &r.result),
             }));
             if status == ResultStatus::Done { 0 } else { 1 }
@@ -899,6 +908,30 @@ fn cmd_feedback(parsed: &Parsed) -> i32 {
     }
 }
 
+fn cmd_cases(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let limit = parsed
+        .value("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    match store.list_agent_cases(parsed.value("tenant"), parsed.value("outcome"), limit) {
+        Ok(cases) => {
+            print_json(&json!({"count": cases.len(), "cases": cases}));
+            0
+        }
+        Err(e) => {
+            eprintln!("cases: {e}");
+            1
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
@@ -932,6 +965,7 @@ pub fn usage() {
          reflections [CODE] [--limit N]  print structured self-reflections\n  \
          templates [--enabled-only] [--tenant T] / template enable|disable|delete ID\n  \
          feedback [--type T] [--target ID] [--tenant T] [--limit N]  print experience feedback ledger\n  \
+         cases [--outcome S] [--tenant T] [--limit N]  print case reasoning ledger\n  \
          --version | -h               print version / this help"
     );
 }

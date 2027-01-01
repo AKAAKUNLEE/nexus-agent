@@ -1014,6 +1014,7 @@ impl Server {
             ("GET", "/api/templates") => self.api_templates_list(stream, req, principal),
             ("POST", "/api/templates/enable") => self.api_template_enable(stream, req, principal),
             ("GET", "/api/feedback") => self.api_feedback_list(stream, req, principal),
+            ("GET", "/api/cases") => self.api_cases_list(stream, req, principal),
             ("GET", "/api/usage") => {
                 if self.multi_tenant {
                     let value = match usage_summary_json_for_tenant(store, &principal.tenant_id) {
@@ -1695,6 +1696,26 @@ impl Server {
                 200,
                 &json!({"count": feedback.len(), "feedback": feedback}),
             ),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_cases_list(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50);
+        let tenant = self.multi_tenant.then_some(principal.tenant_id.as_str());
+        match self
+            .store
+            .list_agent_cases(tenant, req.query("outcome"), limit)
+        {
+            Ok(cases) => write_json(stream, 200, &json!({"count": cases.len(), "cases": cases})),
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }

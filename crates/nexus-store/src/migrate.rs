@@ -57,6 +57,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 11,
         sql: SCHEMA_V11,
     },
+    Migration {
+        version: 12,
+        sql: SCHEMA_V12,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -460,6 +464,32 @@ CREATE TABLE IF NOT EXISTS agent_feedback (
 CREATE INDEX IF NOT EXISTS idx_agent_feedback_target ON agent_feedback(target_type, target_id, seq);
 CREATE INDEX IF NOT EXISTS idx_agent_feedback_tenant ON agent_feedback(tenant_id, seq);
 CREATE INDEX IF NOT EXISTS idx_agent_feedback_task ON agent_feedback(task_code, round);
+"#;
+
+/// M11 案例推理账本：
+/// - `agent_cases` 沉淀成功/失败目标的完整案例（澄清问题、显式假设、DAG 结构模式、教训），
+///   供规划器按相似度复用历史案例，降低模糊目标下的规划偏差；
+/// - `score` 与 M10 反馈账本联动，成功提权、失败降权；案例只影响上下文参考，
+///   绝不绕过计划审批、角色权限位、工具门禁与隐私链。
+const SCHEMA_V12: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_cases (
+    id                 TEXT PRIMARY KEY,
+    goal               TEXT NOT NULL,
+    tags_json          TEXT NOT NULL DEFAULT '[]',
+    outcome            TEXT NOT NULL DEFAULT 'success',
+    clarifications_json TEXT NOT NULL DEFAULT '[]',
+    assumptions_json   TEXT NOT NULL DEFAULT '[]',
+    dag_pattern_json   TEXT NOT NULL DEFAULT '[]',
+    lesson             TEXT NOT NULL DEFAULT '',
+    scope              TEXT NOT NULL DEFAULT 'global',
+    tenant_id          TEXT NOT NULL DEFAULT '',
+    hits               INTEGER NOT NULL DEFAULT 0,
+    score              REAL NOT NULL DEFAULT 1.0,
+    created_ms         INTEGER NOT NULL,
+    updated_ms         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_cases_scope ON agent_cases(scope, tenant_id, updated_ms);
+CREATE INDEX IF NOT EXISTS idx_agent_cases_outcome ON agent_cases(outcome, created_ms);
 "#;
 
 /// 读取当前 schema 版本。

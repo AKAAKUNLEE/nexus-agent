@@ -20,8 +20,8 @@ use nexus_protocol::{
     Usage,
 };
 use nexus_store::{
-    AgentExperienceInput, AgentFeedback, AgentMemory, AgentPlanTemplate, AgentReflection,
-    AgentReplan, AgentSkill, OUTCOME_FAILURE, Store,
+    AgentCase, AgentExperienceInput, AgentFeedback, AgentMemory, AgentPlanTemplate,
+    AgentReflection, AgentReplan, AgentSkill, OUTCOME_FAILURE, Store,
 };
 use nexus_tools::ToolHost;
 use serde_json::{Value, json};
@@ -31,12 +31,14 @@ use crate::approval::{
     new_approval_code, policy_auto_approve, requires_approval,
 };
 use crate::budget::BudgetLedger;
+use crate::clarify::{Clarification, analyze as clarify_goal, assumptions_brief};
 use crate::config::RuntimeConfig;
 use crate::error::{Result, RuntimeError};
 use crate::executor::{RuntimeExecutor, TaskContext};
 use crate::planner::{
-    AdaptiveOptions, DynamicPlanner, RepairDiagnosis, apply_round_feedback, distill_plan_template,
-    failure_diagnosis, record_success_learning, review_rejected, short_hash, write_reflection,
+    AdaptiveOptions, DynamicPlanner, RepairDiagnosis, apply_round_feedback, distill_agent_case,
+    distill_plan_template, failure_diagnosis, record_success_learning, review_rejected, short_hash,
+    write_reflection,
 };
 use crate::roles::{RiskLevel, RoleTable, risk_of};
 
@@ -69,6 +71,10 @@ pub struct AdaptiveOutcome {
     pub feedback: Vec<AgentFeedback>,
     /// 是否因反思质量停滞而提前停止重规划（M10）。
     pub stalled_early: bool,
+    /// 模糊目标生成的澄清问题与显式假设（M11）。
+    pub clarifications: Vec<Clarification>,
+    /// 本轮沉淀的目标案例（成功或失败均可，M11）。
+    pub cases_distilled: Vec<AgentCase>,
 }
 
 /// 运行结果：调度报告 + 任务级 RESULT-BLOCK + 计划审批决定。
@@ -184,6 +190,27 @@ impl Runtime {
         let mut templates_distilled = Vec::new();
         let mut feedback = Vec::new();
         let mut stalled_early = false;
+        let mut cases_distilled = Vec::new();
+        let clarifications = if options.clarify_goals {
+            clarify_goal(goal)
+        } else {
+            Vec::new()
+        };
+        if !clarifications.is_empty() {
+            let _ = self.store.append_audit(
+                "adaptive.clarify",
+                Some(&base_code),
+                None,
+                Some("planner"),
+                &json!({
+                    "goal": goal,
+                    "clarifications": clarifications.iter().map(|c| json!({
+                        "question": c.question, "assumption": c.assumption
+                    })).collect::<Vec<_>>(),
+                }),
+            );
+        }
+        let assumption_text = assumptions_brief(&clarifications);
         let mut diagnosis: Option<RepairDiagnosis> = None;
         let mut review_rounds = 0u8;
         let total_rounds = 1 + options.max_replans as usize;
@@ -206,7 +233,7 @@ impl Runtime {
             );
             card.constraints = constraints.clone();
             card.approval_policy = approval_policy;
-            let brief = hints.brief(1200);
+            let brief = format!("{assumption_text}{}", hints.brief(1200));
             let mut diagnosis_text = diagnosis
                 .as_ref()
                 .map(|d| format!("{}: {}", d.trigger, d.reason));
@@ -238,6 +265,8 @@ impl Runtime {
                     "memories": hints.memories.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
                     "skills": hints.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                     "templates": hints.templates.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+                    "cases": hints.cases.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+                    "assumptions": clarifications.iter().map(|c| c.assumption.clone()).collect::<Vec<_>>(),
                 }),
             );
 
@@ -341,6 +370,12 @@ impl Runtime {
                         "prev_quality": prev.quality,
                     }),
                 );
+                if let Some(c) = distill_agent_case(
+                    &self.store, goal, &card, &clarifications, options, false,
+                    &format!("停滞早停：{}", last.lesson),
+                ) {
+                    cases_distilled.push(c);
+                }
                 return Ok(AdaptiveOutcome {
                     base_code: base_code.clone(),
                     code,
@@ -354,6 +389,8 @@ impl Runtime {
                     templates_distilled,
                     feedback,
                     stalled_early,
+                    clarifications,
+                    cases_distilled,
                 });
             }
 
@@ -368,6 +405,17 @@ impl Runtime {
                         if let Some(tpl) = distill_plan_template(&self.store, goal, &card, options) {
                             templates_distilled.push(tpl);
                         }
+                        if let Some(c) = distill_agent_case(
+                            &self.store,
+                            goal,
+                            &card,
+                            &clarifications,
+                            options,
+                            true,
+                            reflections.last().map(|r| r.lesson.as_str()).unwrap_or("达成目标"),
+                        ) {
+                            cases_distilled.push(c);
+                        }
                         let _ = self.store.append_audit(
                             "adaptive.done",
                             Some(&code),
@@ -377,6 +425,7 @@ impl Runtime {
                                 "round": round,
                                 "skills_distilled": skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                                 "templates_distilled": templates_distilled.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+                                "cases_distilled": cases_distilled.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
                             }),
                         );
                         return Ok(AdaptiveOutcome {
@@ -392,6 +441,8 @@ impl Runtime {
                             templates_distilled,
                             feedback,
                             stalled_early,
+                            clarifications,
+                            cases_distilled,
                         });
                     }
                     Some(rejection) if review_rounds < options.max_review_rounds => {
@@ -416,6 +467,11 @@ impl Runtime {
                             Some("runtime"),
                             &json!({"round": round, "reason": rejection}),
                         );
+                        if let Some(c) = distill_agent_case(
+                            &self.store, goal, &card, &clarifications, options, false, &rejection,
+                        ) {
+                            cases_distilled.push(c);
+                        }
                         return Ok(AdaptiveOutcome {
                             base_code: base_code.clone(),
                             code,
@@ -429,6 +485,8 @@ impl Runtime {
                             templates_distilled,
                             feedback,
                             stalled_early,
+                            clarifications,
+                            cases_distilled,
                         });
                     }
                 }
@@ -452,6 +510,16 @@ impl Runtime {
                 )?);
             }
         }
+        let last_card = runs
+            .last()
+            .and_then(|_| self.store.get_task(&base_code).ok());
+        if let Some(card) = last_card
+            && let Some(c) = distill_agent_case(
+                &self.store, goal, &card, &clarifications, options, false, "重规划预算耗尽",
+            )
+        {
+            cases_distilled.push(c);
+        }
         Ok(AdaptiveOutcome {
             base_code: base_code.clone(),
             code: base_code,
@@ -465,6 +533,8 @@ impl Runtime {
             templates_distilled,
             feedback,
             stalled_early,
+            clarifications,
+            cases_distilled,
         })
     }
 

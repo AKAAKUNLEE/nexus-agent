@@ -7,6 +7,7 @@
 
 pub mod approval;
 pub mod budget;
+pub mod clarify;
 pub mod config;
 pub mod context;
 pub mod error;
@@ -27,6 +28,7 @@ pub use approval::{
     ScriptedGate, decide_with_audit, new_approval_code, policy_auto_approve, requires_approval,
 };
 pub use budget::{AUDIT_BUDGET_EXCEEDED, BudgetCheck, BudgetLedger};
+pub use clarify::{Clarification, analyze as clarify_goal, assumptions_brief};
 pub use config::RuntimeConfig;
 pub use error::{Result, RuntimeError};
 pub use executor::{RuntimeExecutor, TaskContext};

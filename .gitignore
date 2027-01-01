@@ -11,3 +11,5 @@ apps/web/node_modules/
 apps/web/dist/
 apps/desktop/src-tauri/binaries/*.exe
 apps/desktop/dist-portable/
+__pycache__/
+*.pyc

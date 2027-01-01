@@ -1,4 +1,4 @@
-# 部署样例（M6-C / M7-C / M8-D / M9-C / M10-C）
+# 部署样例（M6-C / M7-C / M8-D / M9-C / M10-C / M11-C）
 
 `deploy/` 提供三种常见部署形态，均围绕同一个 `nexus-server` 内核展开：
 
@@ -64,4 +64,8 @@ M9 起 `doctor` 额外检查 `agent_cognition`（反思数与计划模板数/待
 M10 起 `doctor` 额外检查 `agent_feedback`（反馈账本条数与降权次数），期望 schema v11。
 `GET /api/feedback` 与 `nexus-server feedback` 查询按成败调整记忆/技能/模板权重的轨迹；
 工具参数预判写 `tool.preflight` 审计，停滞早停写 `adaptive.exhausted`（`reason="stall"`）。
+
+M11 起 `doctor` 额外检查 `agent_cases`（案例总数与失败教训数），期望 schema v12。
+`GET /api/cases` 与 `nexus-server cases` 查询目标级案例（澄清问题、显式假设、DAG 模式与教训）；
+模糊目标生成 `adaptive.clarify` 审计并注入显式假设，案例权重调整同样记录在 `agent_feedback`（`target_type="case"`）。
 

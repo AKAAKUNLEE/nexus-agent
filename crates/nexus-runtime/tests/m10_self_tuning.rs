@@ -180,6 +180,8 @@ fn m10_feedback_downweights_on_failure_and_upweights_on_success() {
     let options = AdaptiveOptions {
         allow_llm_plan: false,
         max_replans: 0,
+        reuse_cases: false,
+        clarify_goals: false,
         ..Default::default()
     };
 

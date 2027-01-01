@@ -14,14 +14,15 @@ use nexus_protocol::{
     ApprovalPolicy, Constraints, PROTOCOL_VERSION, Privacy, Role, SubTask, TaskCard, validate,
 };
 use nexus_store::{
-    AgentExperience, AgentFeedback, AgentFeedbackInput, AgentMemory, AgentPlanTemplate,
-    AgentPlanTemplateInput, AgentReflection, AgentSkill, FEEDBACK_OUTCOME_FAILURE,
-    FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, FEEDBACK_TARGET_SKILL,
+    AgentCase, AgentCaseInput, AgentExperience, AgentFeedback, AgentFeedbackInput, AgentMemory,
+    AgentPlanTemplate, AgentPlanTemplateInput, AgentReflection, AgentSkill, CASE_OUTCOME_FAILURE,
+    CASE_OUTCOME_SUCCESS, CASE_SCOPE_TENANT, FEEDBACK_OUTCOME_FAILURE, FEEDBACK_OUTCOME_SUCCESS,
+    FEEDBACK_TARGET_CASE, FEEDBACK_TARGET_MEMORY, FEEDBACK_TARGET_SKILL,
     FEEDBACK_TARGET_TEMPLATE, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, REFLECTION_VERDICT_FAILURE,
     REFLECTION_VERDICT_PARTIAL, REFLECTION_VERDICT_SUCCESS, Store, TEMPLATE_SCOPE_GLOBAL,
     TEMPLATE_SCOPE_TENANT,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// 自适应执行策略（有界自修复，避免无限重规划烧预算）。
 #[derive(Debug, Clone)]
@@ -52,6 +53,10 @@ pub struct AdaptiveOptions {
     pub preflight_tools: bool,
     /// 连续两轮反思质量停滞时提前停止重规划（M10，只收缩不扩张轮次）。
     pub stall_early_stop: bool,
+    /// 是否检索并复用历史目标案例（M11）。
+    pub reuse_cases: bool,
+    /// 是否对模糊目标生成澄清问题与显式假设（M11）。
+    pub clarify_goals: bool,
     /// 自动写入记忆的作用域：`global` / `tenant` / `task`。
     pub memory_scope: String,
     /// 可选的基础任务码（服务侧需预先登记租户归属时传入）。
@@ -76,6 +81,8 @@ impl Default for AdaptiveOptions {
             feedback_weighting: true,
             preflight_tools: true,
             stall_early_stop: true,
+            reuse_cases: true,
+            clarify_goals: true,
             memory_scope: "global".to_owned(),
             base_code: None,
             tenant_id: String::new(),
@@ -99,12 +106,26 @@ pub struct PlanHints {
     pub experiences: Vec<AgentExperience>,
     pub skills: Vec<AgentSkill>,
     pub templates: Vec<AgentPlanTemplate>,
+    /// 按相似度检索的历史目标案例（M11）。
+    pub cases: Vec<AgentCase>,
 }
 
 impl PlanHints {
     /// 拼成供子任务输入引用的紧凑文本（有字符上限，防止撑爆上下文）。
     pub fn brief(&self, max_chars: usize) -> String {
         let mut out = String::new();
+        for c in &self.cases {
+            push_line(
+                &mut out,
+                max_chars,
+                &format!("- 历史案例[{}]：{} → {}；{}", c.outcome, c.goal, c.lesson,
+                    if c.assumptions.is_empty() {
+                        String::new()
+                    } else {
+                        format!("沿用假设：{}", c.assumptions.join("；"))
+                    }),
+            );
+        }
         for t in &self.templates {
             push_line(&mut out, max_chars, &format!("- 计划模板[{}]：{}", t.title, t.goal_hint));
         }
@@ -169,11 +190,21 @@ impl DynamicPlanner {
         } else {
             Vec::new()
         };
+        let cases = if options.reuse_cases {
+            let matched = store.match_agent_cases(goal, tenant, 2).unwrap_or_default();
+            for c in &matched {
+                let _ = store.record_agent_case_hit(&c.id);
+            }
+            matched
+        } else {
+            Vec::new()
+        };
         PlanHints {
             memories,
             experiences,
             skills,
             templates,
+            cases,
         }
     }
 
@@ -206,6 +237,7 @@ impl DynamicPlanner {
             .map(|m| format!("memory:{}", m.id))
             .chain(hints.skills.iter().map(|s| format!("skill:{}", s.name)))
             .chain(hints.templates.iter().map(|t| format!("template:{}", t.id)))
+            .chain(hints.cases.iter().map(|c| format!("case:{}", c.id)))
             .collect();
         TaskCard {
             protocol_version: PROTOCOL_VERSION.to_owned(),
@@ -640,6 +672,62 @@ pub fn distill_plan_template(
         .ok()
 }
 
+/// 从一次目标执行（成/败均可）沉淀案例，保留澄清问题、显式假设与 DAG 结构模式。
+/// 案例仅作后续规划参考，复用仍走完整协议校验与审批门禁。
+#[allow(clippy::too_many_arguments)]
+pub fn distill_agent_case(
+    store: &Store,
+    goal: &str,
+    card: &TaskCard,
+    clarifications: &[crate::clarify::Clarification],
+    options: &AdaptiveOptions,
+    success: bool,
+    lesson: &str,
+) -> Option<AgentCase> {
+    if card.dag.is_empty() {
+        return None;
+    }
+    let scope = if options.memory_scope == "tenant" && !options.tenant_id.is_empty() {
+        CASE_SCOPE_TENANT
+    } else {
+        "global"
+    };
+    let pattern: Vec<Value> = card
+        .dag
+        .iter()
+        .map(|st| {
+            json!({
+                "id": st.id,
+                "role": st.role,
+                "depends_on": st.depends_on,
+            })
+        })
+        .collect();
+    store
+        .save_agent_case(AgentCaseInput {
+            id: format!("case-{}", short_hash(goal)),
+            goal: goal.to_owned(),
+            tags: keyword_tags(goal),
+            outcome: if success {
+                CASE_OUTCOME_SUCCESS
+            } else {
+                CASE_OUTCOME_FAILURE
+            }
+            .to_owned(),
+            clarifications: clarifications.iter().map(|c| c.question.clone()).collect(),
+            assumptions: clarifications.iter().map(|c| c.assumption.clone()).collect(),
+            dag_pattern: Value::Array(pattern),
+            lesson: truncate(lesson, 200),
+            scope: scope.to_owned(),
+            tenant_id: if scope == CASE_SCOPE_TENANT {
+                options.tenant_id.clone()
+            } else {
+                String::new()
+            },
+        })
+        .ok()
+}
+
 /// 生成结构化自我反思，作为下一轮的诊断输入与审计留痕。
 #[allow(clippy::too_many_arguments)]
 pub fn write_reflection(
@@ -742,6 +830,12 @@ pub fn apply_round_feedback(
                 .templates
                 .iter()
                 .map(|t| (FEEDBACK_TARGET_TEMPLATE, t.id.as_str())),
+        )
+        .chain(
+            hints
+                .cases
+                .iter()
+                .map(|c| (FEEDBACK_TARGET_CASE, c.id.as_str())),
         );
     let mut out = Vec::new();
     for (target_type, target_id) in targets {

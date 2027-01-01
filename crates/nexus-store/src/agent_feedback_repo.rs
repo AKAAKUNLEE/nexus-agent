@@ -1,4 +1,4 @@
-//! M10 经验反馈账本：按任务成败反向调整记忆/技能/计划模板权重。
+//! M10/M11 经验反馈账本：按任务成败反向调整记忆/技能/模板/案例权重。
 //!
 //! 设计边界：
 //! - 权重只影响检索排序，不绕过审批门禁、角色权限位与隐私链；
@@ -14,6 +14,7 @@ use crate::{Store, now_ms};
 pub const FEEDBACK_TARGET_MEMORY: &str = "memory";
 pub const FEEDBACK_TARGET_SKILL: &str = "skill";
 pub const FEEDBACK_TARGET_TEMPLATE: &str = "template";
+pub const FEEDBACK_TARGET_CASE: &str = "case";
 
 pub const FEEDBACK_OUTCOME_SUCCESS: &str = "success";
 pub const FEEDBACK_OUTCOME_FAILURE: &str = "failure";
@@ -67,6 +68,7 @@ impl Store {
         let target_type = match input.target_type.as_str() {
             FEEDBACK_TARGET_SKILL => FEEDBACK_TARGET_SKILL,
             FEEDBACK_TARGET_TEMPLATE => FEEDBACK_TARGET_TEMPLATE,
+            FEEDBACK_TARGET_CASE => FEEDBACK_TARGET_CASE,
             _ => FEEDBACK_TARGET_MEMORY,
         };
         let outcome = if input.outcome == FEEDBACK_OUTCOME_SUCCESS {
@@ -118,6 +120,9 @@ impl Store {
             }
             FEEDBACK_TARGET_TEMPLATE => {
                 let _ = self.adjust_agent_plan_template_score(&target_id, feedback.delta);
+            }
+            FEEDBACK_TARGET_CASE => {
+                let _ = self.adjust_agent_case_score(&target_id, feedback.delta);
             }
             _ => {
                 let _ = self.adjust_agent_memory_score(&target_id, feedback.delta);
@@ -245,7 +250,7 @@ mod tests {
     #[test]
     fn feedback_adjusts_scores_and_clamps() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 11);
+        assert_eq!(store.user_version().expect("version"), 12);
         store
             .save_agent_memory(AgentMemoryInput {
                 id: "m1".into(),

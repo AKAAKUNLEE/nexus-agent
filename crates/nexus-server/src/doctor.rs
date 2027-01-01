@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::engine::EngineOptions;
 
-const EXPECTED_SCHEMA: i64 = 11;
+const EXPECTED_SCHEMA: i64 = 12;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -260,6 +260,13 @@ fn inspect(db: &Path, config: Option<&Path>) -> (&'static str, Vec<Check>) {
         name: "agent_feedback",
         status: "info",
         message: format!("{feedback} feedback entries ({negative} downweights)"),
+    });
+    let cases = count("SELECT COUNT(*) FROM agent_cases");
+    let failed_cases = count("SELECT COUNT(*) FROM agent_cases WHERE outcome = 'failure'");
+    checks.push(Check {
+        name: "agent_cases",
+        status: "info",
+        message: format!("{cases} cases ({failed_cases} failure lessons)"),
     });
     drop(conn);
 

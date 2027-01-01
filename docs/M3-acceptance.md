@@ -133,3 +133,13 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 40 | CLI/MCP/HTTP 三接口面、管理后台权重与反馈展示、`doctor` 反馈检查、schema v11 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m10_http_feedback_ledger_tenant_isolation`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
 
 运维提示：`nexus-server feedback [--type T] [--target ID]` 或 `GET /api/feedback` 查看权重调整轨迹；`tool.preflight` 审计用于定位被预判拦截的模型调用，权限位与审批门禁不受影响。
+
+## M11 案例推理与主动澄清（v0.12.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 41 | Schema v12：`agent_cases` 迁移幂等、按租户/结果过滤、相似度与权重排序、命中统计与 `case` 反馈权重调整 | 通过 | `migrate.rs`、`agent_case_repo.rs::cases_match_by_similarity_and_tenant_scope`、`agent_feedback_repo.rs` |
+| 42 | 模糊目标澄清与显式假设注入 `adaptive.clarify`/`adaptive.plan`/模型上下文；成功/失败轨迹沉淀案例并按相似度复用，反馈升降权；租户隔离 | 通过 | `clarify.rs`、`planner.rs::distill_agent_case`、`runtime.rs::run_adaptive`、`crates/nexus-runtime/tests/m11_case_clarify.rs`（3 项） |
+| 43 | CLI/MCP/HTTP 三接口面、管理后台案例表、`doctor` 案例检查、schema v12 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m11_http_case_ledger_tenant_isolation`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
+
+运维提示：`nexus-server cases [--outcome S]` 或 `GET /api/cases` 查看案例账本（澄清问题、显式假设、DAG 模式与失败教训）；`adaptive.clarify` 审计记录模糊目标的追问与默认假设，评审时可按假设核对交付。

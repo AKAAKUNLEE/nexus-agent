@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn subscription_lifecycle_events_and_metrics() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.user_version().unwrap(), 11);
+        assert_eq!(store.user_version().unwrap(), 12);
 
         let t1 = store.create_tenant("alpha", PLAN_FREE).unwrap();
         let t2 = store.create_tenant("beta", PLAN_PRO).unwrap();

@@ -462,6 +462,23 @@ impl Session {
                         .map_err(|e| e.to_string()),
                 )))
             }
+            "case_list" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_agent_cases(
+                            str_param(&args, "tenant_id"),
+                            str_param(&args, "outcome"),
+                            limit,
+                        )
+                        .map(|cases| json!({"count": cases.len(), "cases": cases}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
             other => Some(Outgoing::Frame(error_response(
                 id,
                 -32602,
@@ -1280,13 +1297,26 @@ pub fn mcp_tool_specs() -> Vec<Value> {
         // --- M10 经验反馈账本 ---
         json!({
             "name": "feedback_list",
-            "description": "查询经验反馈账本（记忆/技能/模板权重调整记录，可按目标过滤）",
+            "description": "查询经验反馈账本（记忆/技能/模板/案例权重调整记录，可按目标过滤）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "tenant_id": { "type": "string" },
                     "target_type": { "type": "string" },
                     "target_id": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        // --- M11 案例推理账本 ---
+        json!({
+            "name": "case_list",
+            "description": "查询目标级案例推理账本（澄清问题、显式假设、DAG 模式与成败教训）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tenant_id": { "type": "string" },
+                    "outcome": { "type": "string", "description": "success 或 failure" },
                     "limit": { "type": "integer" }
                 }
             }
