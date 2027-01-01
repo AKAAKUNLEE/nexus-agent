@@ -49,6 +49,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         sql: SCHEMA_V9,
     },
+    Migration {
+        version: 10,
+        sql: SCHEMA_V10,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -391,6 +395,42 @@ CREATE TABLE IF NOT EXISTS agent_replans (
     created_ms  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_agent_replans_task ON agent_replans(task_code, round);
+"#;
+
+/// M9 认知闭环账本：
+/// - `agent_reflections`：每轮自适应运行的自我评估，作为下一轮诊断输入；
+/// - `agent_plan_templates`：成功轨迹沉淀的可复用 DAG 模板，`enabled=0` 表示待审批，绝不自动放行。
+const SCHEMA_V10: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_reflections (
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_code     TEXT NOT NULL,
+    round         INTEGER NOT NULL,
+    goal          TEXT NOT NULL,
+    verdict       TEXT NOT NULL DEFAULT 'mixed',
+    quality       REAL NOT NULL DEFAULT 0.0,
+    findings_json TEXT NOT NULL DEFAULT '[]',
+    lesson        TEXT NOT NULL DEFAULT '',
+    created_ms    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_reflections_task ON agent_reflections(task_code, round);
+CREATE TABLE IF NOT EXISTS agent_plan_templates (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL UNIQUE,
+    pattern_key    TEXT NOT NULL DEFAULT '',
+    title          TEXT NOT NULL,
+    goal_hint      TEXT NOT NULL DEFAULT '',
+    tags_json      TEXT NOT NULL DEFAULT '[]',
+    dag_json       TEXT NOT NULL DEFAULT '{}',
+    required_perms TEXT NOT NULL DEFAULT 'read',
+    scope          TEXT NOT NULL DEFAULT 'global',
+    tenant_id      TEXT NOT NULL DEFAULT '',
+    success_count  INTEGER NOT NULL DEFAULT 0,
+    hits           INTEGER NOT NULL DEFAULT 0,
+    enabled        INTEGER NOT NULL DEFAULT 0,
+    created_ms     INTEGER NOT NULL,
+    updated_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_templates_scope ON agent_plan_templates(scope, tenant_id, updated_ms);
 "#;
 
 /// 读取当前 schema 版本。

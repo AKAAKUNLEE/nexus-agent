@@ -196,3 +196,99 @@ fn m8_http_memory_isolation_skills_rbac_and_adaptive_acceptance() {
     assert_eq!(status, 200);
     assert_eq!(replans["count"], 0);
 }
+
+#[test]
+fn m9_http_reflections_templates_and_rbac() {
+    let (_ws, db, port, _model) = setup("m9-http");
+    let owner_a = token_for(&db, "Acme", ROLE_OWNER);
+    let member_a = token_for(&db, "Acme", ROLE_MEMBER);
+    let owner_b = token_for(&db, "Beta", ROLE_OWNER);
+    let store = Store::open(&db).unwrap();
+    // 建立归属 Acme 的任务以便验证反思可见性
+    store
+        .insert_task(&nexus_protocol::TaskCard {
+            protocol_version: nexus_protocol::PROTOCOL_VERSION.to_owned(),
+            code: "adaptive-m9".into(),
+            goal: "检查部署清单".into(),
+            dag: vec![nexus_protocol::SubTask {
+                id: "research".into(),
+                role: nexus_protocol::Role::Researcher,
+                depends_on: vec![],
+                input: "检查".into(),
+                budget: Default::default(),
+            }],
+            constraints: nexus_protocol::Constraints::default(),
+            approval_policy: nexus_protocol::ApprovalPolicy::Never,
+            context_refs: Vec::new(),
+        })
+        .unwrap();
+    let tenant_id = store
+        .list_tenants()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "Acme")
+        .unwrap()
+        .id;
+    store.claim_task_tenant("adaptive-m9", &tenant_id).unwrap();
+    let refl = store
+        .save_agent_reflection("adaptive-m9", 1, "检查部署清单", "success", 0.95, vec!["2/2 完成".into()], "保持计划")
+        .unwrap();
+    let tpl = store
+        .save_agent_plan_template(nexus_store::AgentPlanTemplateInput {
+            id: "tpl-http".into(),
+            name: "deploy-check".into(),
+            pattern_key: "deploy".into(),
+            title: "部署核对".into(),
+            goal_hint: "检查部署清单".into(),
+            tags: vec!["deploy".into()],
+            dag: json!({"dag": []}),
+            required_perms: "read".into(),
+            scope: nexus_store::TEMPLATE_SCOPE_TENANT.to_owned(),
+            tenant_id: tenant_id.clone(),
+        })
+        .unwrap();
+    assert!(!tpl.enabled);
+
+    let (status, list) = http(port, "GET", "/api/reflections?code=adaptive-m9", Some(&owner_a), None);
+    assert_eq!(status, 200, "body={list}");
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["reflections"][0]["seq"], refl.seq);
+    let (status, _) = http(port, "GET", "/api/reflections?code=adaptive-m9", Some(&owner_b), None);
+    assert_eq!(status, 403);
+    let (_, all) = http(port, "GET", "/api/reflections", Some(&owner_b), None);
+    assert_eq!(all["count"], 0, "跨租户反思不可见");
+
+    let (_, templates) = http(port, "GET", "/api/templates", Some(&owner_a), None);
+    assert_eq!(templates["count"], 1);
+    assert_eq!(templates["templates"][0]["enabled"], false);
+    let (_, other_templates) = http(port, "GET", "/api/templates", Some(&owner_b), None);
+    assert_eq!(other_templates["count"], 0);
+
+    let (status, _) = http(
+        port,
+        "POST",
+        "/api/templates/enable",
+        Some(&member_a),
+        Some(&json!({"id": "tpl-http"}).to_string()),
+    );
+    assert_eq!(status, 403);
+    let (status, _) = http(
+        port,
+        "POST",
+        "/api/templates/enable",
+        Some(&owner_b),
+        Some(&json!({"id": "tpl-http"}).to_string()),
+    );
+    assert_eq!(status, 403);
+    let (status, enabled) = http(
+        port,
+        "POST",
+        "/api/templates/enable",
+        Some(&owner_a),
+        Some(&json!({"id": "tpl-http"}).to_string()),
+    );
+    assert_eq!(status, 200, "body={enabled}");
+    assert_eq!(enabled["enabled"], true);
+    let (_, enabled_list) = http(port, "GET", "/api/templates?enabled_only=true", Some(&owner_a), None);
+    assert_eq!(enabled_list["count"], 1);
+}

@@ -63,7 +63,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
 <body>
 <div class="app">
   <aside class="sidebar">
-    <div class="brand">NexusAgent<small>云端管理后台 · M7</small></div>
+    <div class="brand">NexusAgent<small>云端管理后台 · M9</small></div>
     <button class="nav-item active" data-tab="overview">概览指标</button>
     <button class="nav-item" data-tab="subscriptions">订阅管理</button>
     <button class="nav-item" data-tab="billing">账单与配额</button>
@@ -73,6 +73,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
     <button class="nav-item" data-tab="requests">请求诊断</button>
     <button class="nav-item" data-tab="alerts">告警中心</button>
     <button class="nav-item" data-tab="reliability">静默与投递</button>
+    <button class="nav-item" data-tab="cognition">智能层</button>
     <div class="sidebar-foot">所有数据经 /api/admin/* 获取<br />令牌仅存于当前会话</div>
   </aside>
   <main class="main">
@@ -92,6 +93,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
       <section id="tab-requests" style="display:none"></section>
       <section id="tab-alerts" style="display:none"></section>
       <section id="tab-reliability" style="display:none"></section>
+      <section id="tab-cognition" style="display:none"></section>
     </div>
   </main>
 </div>
@@ -582,6 +584,95 @@ async function renderReliability() {
   });
 }
 
+async function renderCognition() {
+  const [memories, skills, templates, reflections] = await Promise.all([
+    api("/api/memories?q=&limit=50"),
+    api("/api/skills"),
+    api("/api/templates"),
+    api("/api/reflections?limit=50"),
+  ]);
+  const mRows = (memories.memories || []).map((m) => `<tr>
+    <td><code>${esc(m.id)}</code></td><td>${esc(m.title)}</td>
+    <td>${esc(m.scope)}</td><td>${esc((m.tags || []).join(", "))}</td>
+    <td>${m.hits}</td><td>${ts(m.updated_ms)}</td>
+  </tr>`).join("");
+  const sRows = (skills.skills || []).map((s) => `<tr>
+    <td><code>${esc(s.id)}</code></td><td>${esc(s.name)}</td><td>${esc(s.description)}</td>
+    <td>${esc(s.required_perms)} / ${esc(s.risk)}</td><td>${s.success_count}</td>
+    <td>${s.enabled ? statusTag("enabled") : statusTag("pending")}</td>
+    <td><button class="mini" data-skill="${esc(s.id)}" data-enable="${s.enabled ? "false" : "true"}">${s.enabled ? "停用" : "审批启用"}</button></td>
+  </tr>`).join("");
+  const tRows = (templates.templates || []).map((t) => `<tr>
+    <td><code>${esc(t.id)}</code></td><td>${esc(t.title)}</td><td>${esc(t.scope)}</td>
+    <td>${esc((t.tags || []).join(", "))}</td><td>${t.success_count} / ${t.hits}</td>
+    <td>${t.enabled ? statusTag("enabled") : statusTag("pending")}</td>
+    <td><button class="mini" data-tpl="${esc(t.id)}" data-enable="${t.enabled ? "false" : "true"}">${t.enabled ? "停用" : "审批启用"}</button></td>
+  </tr>`).join("");
+  const rRows = (reflections.reflections || []).map((r) => `<tr>
+    <td>${r.seq}</td><td><code>${esc(r.task_code)}</code></td><td>${r.round}</td>
+    <td>${statusTag(r.verdict)}</td><td>${Number(r.quality || 0).toFixed(2)}</td>
+    <td>${esc((r.findings || []).join(" · "))}</td><td>${esc(r.lesson)}</td><td>${ts(r.created_ms)}</td>
+  </tr>`).join("");
+  $("#tab-cognition").innerHTML = `
+    <div class="panel"><h2>自适应运行与记忆检索</h2>
+      <div class="row">
+        <input id="ad-goal" placeholder="自然语言目标（提交 TASK-CARD/v1 自适应执行）" style="width:400px" />
+        <button class="primary" id="ad-run">提交自适应任务</button>
+      </div>
+      <div class="row">
+        <input id="mem-title" placeholder="记忆标题" style="width:180px" />
+        <input id="mem-content" placeholder="记忆内容" style="width:280px" />
+        <input id="mem-tags" placeholder="标签（逗号分隔）" style="width:160px" />
+        <button id="mem-save">写入记忆</button>
+      </div>
+      <div class="row">
+        <input id="mem-q" placeholder="检索关键词" style="width:240px" />
+        <button id="mem-search">检索记忆</button>
+      </div>
+    </div>
+    <div class="panel"><h2>记忆账本（${memories.count ?? 0}）</h2>${table(["ID", "标题", "作用域", "标签", "命中", "更新"], mRows)}</div>
+    <div class="panel"><h2>沉淀技能（${skills.count ?? 0}，待审批须显式启用）</h2>${table(["ID", "名称", "描述", "权限/风险", "成功", "状态", "操作"], sRows)}</div>
+    <div class="panel"><h2>计划模板（${templates.count ?? 0}，启用后供规划器复用）</h2>${table(["ID", "标题", "作用域", "标签", "成功/命中", "状态", "操作"], tRows)}</div>
+    <div class="panel"><h2>结构化自我反思（${reflections.count ?? 0}）</h2>${table(["Seq", "任务码", "轮次", "结论", "质量", "诊断", "教训", "时间"], rRows)}</div>
+    <div class="panel"><h2>重规划账本</h2>
+      <div class="row"><input id="rp-code" placeholder="基础任务码 adaptive-..." style="width:280px" /><button id="rp-query">查询</button></div>
+      <div class="row"><pre id="rp-result" class="mini-pre"></pre></div>
+    </div>`;
+  $("#ad-run").onclick = async () => {
+    try { const r = await api("/api/adaptive", "POST", { goal: $("#ad-goal").value.trim() }); notice(`自适应任务已受理：${r.code}`, "ok"); await refresh(); }
+    catch (e) { notice(e.message, "err"); }
+  };
+  $("#mem-save").onclick = async () => {
+    try {
+      await api("/api/memories", "POST", {
+        title: $("#mem-title").value.trim(), content: $("#mem-content").value.trim(),
+        tags: $("#mem-tags").value.split(",").map((s) => s.trim()).filter(Boolean),
+      });
+      notice("记忆已写入", "ok"); await refresh();
+    } catch (e) { notice(e.message, "err"); }
+  };
+  $("#mem-search").onclick = async () => {
+    try { const d = await api("/api/memories?q=" + encodeURIComponent($("#mem-q").value.trim())); notice(`命中 ${d.count} 条记忆`, "ok"); await refresh(); }
+    catch (e) { notice(e.message, "err"); }
+  };
+  $("#tab-cognition").querySelectorAll("[data-skill]").forEach((b) => {
+    b.onclick = async () => {
+      try { await api("/api/skills/enable", "POST", { name: b.dataset.skill, enabled: b.dataset.enable === "true" }); notice("技能审批已更新", "ok"); await refresh(); }
+      catch (e) { notice(e.message, "err"); }
+    };
+  });
+  $("#tab-cognition").querySelectorAll("[data-tpl]").forEach((b) => {
+    b.onclick = async () => {
+      try { await api("/api/templates/enable", "POST", { id: b.dataset.tpl, enabled: b.dataset.enable === "true" }); notice("计划模板审批已更新", "ok"); await refresh(); }
+      catch (e) { notice(e.message, "err"); }
+    };
+  });
+  $("#rp-query").onclick = async () => {
+    try { const d = await api("/api/replans?code=" + encodeURIComponent($("#rp-code").value.trim())); $("#rp-result").textContent = JSON.stringify(d, null, 2); }
+    catch (e) { notice(e.message, "err"); }
+  };
+}
+
 const RENDER = {
   overview: renderOverview,
   subscriptions: renderSubscriptions,
@@ -592,6 +683,7 @@ const RENDER = {
   requests: renderRequests,
   alerts: renderAlerts,
   reliability: renderReliability,
+  cognition: renderCognition,
 };
 async function refresh() {
   notice("");

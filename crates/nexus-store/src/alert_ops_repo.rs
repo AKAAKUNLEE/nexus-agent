@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn alert_silences_and_delivery_retry_queue() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.user_version().unwrap(), 9);
+        assert_eq!(store.user_version().unwrap(), 10);
         let now = now_ms();
 
         assert!(store.active_alert_silence("r1", now).unwrap().is_none());

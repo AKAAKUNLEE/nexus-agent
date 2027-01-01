@@ -307,7 +307,7 @@ fn online_backup_and_restore_cli_while_server_running() {
     assert!(output.status.success(), "stderr={}", String::from_utf8_lossy(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["ok"], true);
-    assert_eq!(report["schema_version"], 9);
+    assert_eq!(report["schema_version"], 10);
     assert_eq!(report["integrity"], "ok");
     assert_eq!(http(port, "GET", "/healthz", None, None).0, 200);
 
@@ -334,7 +334,7 @@ fn online_backup_and_restore_cli_while_server_running() {
     assert_eq!(report["operation"], "restore");
     assert_eq!(report["integrity"], "ok");
     assert_eq!(http(port, "GET", "/api/tasks", Some(&raw), None).0, 200);
-    assert_eq!(Store::open(&db).unwrap().user_version().unwrap(), 9);
+    assert_eq!(Store::open(&db).unwrap().user_version().unwrap(), 10);
 
     // 参数校验
     assert!(!Command::new(env!("CARGO_BIN_EXE_nexus-server"))

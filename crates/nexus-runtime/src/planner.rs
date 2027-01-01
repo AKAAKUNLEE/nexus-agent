@@ -14,7 +14,10 @@ use nexus_protocol::{
     ApprovalPolicy, Constraints, PROTOCOL_VERSION, Privacy, Role, SubTask, TaskCard, validate,
 };
 use nexus_store::{
-    AgentExperience, AgentMemory, AgentSkill, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, Store,
+    AgentExperience, AgentMemory, AgentPlanTemplate, AgentPlanTemplateInput, AgentReflection,
+    AgentSkill, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, REFLECTION_VERDICT_FAILURE,
+    REFLECTION_VERDICT_PARTIAL, REFLECTION_VERDICT_SUCCESS, Store, TEMPLATE_SCOPE_GLOBAL,
+    TEMPLATE_SCOPE_TENANT,
 };
 use serde_json::Value;
 
@@ -35,6 +38,12 @@ pub struct AdaptiveOptions {
     pub tool_self_correct: bool,
     /// 成功后是否从轨迹沉淀候选技能（始终待审批，不自动启用）。
     pub distill_skills: bool,
+    /// 是否检索并复用经审批启用的计划模板（M9）。
+    pub reuse_templates: bool,
+    /// 是否每轮生成结构化自我反思（M9）。
+    pub reflect: bool,
+    /// 成功后是否沉淀候选计划模板（默认禁用，须显式审批启用）。
+    pub distill_templates: bool,
     /// 自动写入记忆的作用域：`global` / `tenant` / `task`。
     pub memory_scope: String,
     /// 可选的基础任务码（服务侧需预先登记租户归属时传入）。
@@ -53,6 +62,9 @@ impl Default for AdaptiveOptions {
             self_consistency: 1,
             tool_self_correct: true,
             distill_skills: true,
+            reuse_templates: true,
+            reflect: true,
+            distill_templates: true,
             memory_scope: "global".to_owned(),
             base_code: None,
             tenant_id: String::new(),
@@ -75,12 +87,16 @@ pub struct PlanHints {
     pub memories: Vec<AgentMemory>,
     pub experiences: Vec<AgentExperience>,
     pub skills: Vec<AgentSkill>,
+    pub templates: Vec<AgentPlanTemplate>,
 }
 
 impl PlanHints {
     /// 拼成供子任务输入引用的紧凑文本（有字符上限，防止撑爆上下文）。
     pub fn brief(&self, max_chars: usize) -> String {
         let mut out = String::new();
+        for t in &self.templates {
+            push_line(&mut out, max_chars, &format!("- 计划模板[{}]：{}", t.title, t.goal_hint));
+        }
         for m in &self.memories {
             push_line(&mut out, max_chars, &format!("- 记忆[{}]：{}：{}", m.title, m.content, m.kind));
         }
@@ -131,10 +147,22 @@ impl DynamicPlanner {
             .search_agent_experiences(goal, None, 4)
             .unwrap_or_default();
         let skills = store.match_agent_skills(goal, 4).unwrap_or_default();
+        let templates = if options.reuse_templates {
+            let matched = store
+                .match_agent_plan_templates(goal, tenant, 2)
+                .unwrap_or_default();
+            for t in &matched {
+                let _ = store.record_agent_plan_template_hit(&t.id);
+            }
+            matched
+        } else {
+            Vec::new()
+        };
         PlanHints {
             memories,
             experiences,
             skills,
+            templates,
         }
     }
 
@@ -152,6 +180,8 @@ impl DynamicPlanner {
     ) -> TaskCard {
         let dag = if let Some(diag) = diagnosis {
             repair_dag(goal, diag, hints)
+        } else if let Some(dag) = template_dag(goal, hints) {
+            dag
         } else if allow_llm
             && let Some(dag) = self.llm_plan(goal, code, constraints.privacy, hints)
         {
@@ -164,6 +194,7 @@ impl DynamicPlanner {
             .iter()
             .map(|m| format!("memory:{}", m.id))
             .chain(hints.skills.iter().map(|s| format!("skill:{}", s.name)))
+            .chain(hints.templates.iter().map(|t| format!("template:{}", t.id)))
             .collect();
         TaskCard {
             protocol_version: PROTOCOL_VERSION.to_owned(),
@@ -266,6 +297,35 @@ impl DynamicPlanner {
         validate(&card).ok()?;
         Some(card.dag)
     }
+}
+
+/// 复用已审批启用的计划模板，适配当前目标后重新走协议校验。
+/// 任何不合法模板一律跳过，退回模型或启发式规划。
+fn template_dag(goal: &str, hints: &PlanHints) -> Option<Vec<SubTask>> {
+    let template = hints.templates.first()?;
+    let mut dag: Vec<SubTask> = serde_json::from_value(template.dag.clone()).ok()?;
+    if dag.is_empty() {
+        return None;
+    }
+    let brief = hints.brief(500);
+    for (idx, st) in dag.iter_mut().enumerate() {
+        st.input = st.input.replace("{goal}", goal);
+        if idx == 0 && !brief.is_empty() {
+            st.input.push_str("\n\n# 记忆与经验参考\n");
+            st.input.push_str(&brief);
+        }
+    }
+    let card = TaskCard {
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        code: "template-check".to_owned(),
+        goal: goal.to_owned(),
+        dag: dag.clone(),
+        constraints: Constraints::default(),
+        approval_policy: ApprovalPolicy::Never,
+        context_refs: Vec::new(),
+    };
+    validate(&card).ok()?;
+    Some(dag)
 }
 
 /// 确定性启发式规划：离线/模型不可用时仍能生成合理 DAG。
@@ -522,6 +582,118 @@ pub fn record_success_learning(
         Err(_) => return Vec::new(),
     };
     vec![skill]
+}
+
+/// 从成功轨迹提炼候选计划模板（默认禁用，须经显式审批启用）。
+pub fn distill_plan_template(
+    store: &Store,
+    goal: &str,
+    card: &TaskCard,
+    options: &AdaptiveOptions,
+) -> Option<AgentPlanTemplate> {
+    if !options.distill_templates || card.dag.is_empty() {
+        return None;
+    }
+    let tags = keyword_tags(goal);
+    let scope = if options.memory_scope == "tenant" && !options.tenant_id.is_empty() {
+        TEMPLATE_SCOPE_TENANT
+    } else {
+        TEMPLATE_SCOPE_GLOBAL
+    };
+    let required_perms = if card
+        .dag
+        .iter()
+        .any(|st| matches!(st.role, Role::Executor | Role::Researcher))
+    {
+        "exec"
+    } else {
+        "read"
+    };
+    store
+        .save_agent_plan_template(AgentPlanTemplateInput {
+            id: format!("tpl-{}", short_hash(goal)),
+            name: format!("auto-{}", short_hash(goal)),
+            pattern_key: tags.first().cloned().unwrap_or_default(),
+            title: truncate(goal, 60),
+            goal_hint: goal.to_owned(),
+            tags,
+            dag: serde_json::to_value(&card.dag).unwrap_or(Value::Null),
+            required_perms: required_perms.to_owned(),
+            scope: scope.to_owned(),
+            tenant_id: if scope == TEMPLATE_SCOPE_TENANT {
+                options.tenant_id.clone()
+            } else {
+                String::new()
+            },
+        })
+        .ok()
+}
+
+/// 生成结构化自我反思，作为下一轮的诊断输入与审计留痕。
+#[allow(clippy::too_many_arguments)]
+pub fn write_reflection(
+    store: &Store,
+    code: &str,
+    round: i64,
+    goal: &str,
+    done: usize,
+    total: usize,
+    failed: usize,
+    replans: usize,
+    tool_corrections: usize,
+    review_rejection: Option<&str>,
+    extra_findings: &[String],
+) -> Option<AgentReflection> {
+    let base = if total > 0 {
+        done as f64 / total as f64
+    } else {
+        0.0
+    };
+    let penalty = 0.05 * replans as f64
+        + 0.03 * tool_corrections as f64
+        + if review_rejection.is_some() { 0.25 } else { 0.0 };
+    let quality = (base - penalty).clamp(0.0, 1.0);
+    let verdict = if review_rejection.is_some() {
+        if done > 0 {
+            REFLECTION_VERDICT_PARTIAL
+        } else {
+            REFLECTION_VERDICT_FAILURE
+        }
+    } else if failed == 0 && done == total {
+        REFLECTION_VERDICT_SUCCESS
+    } else if done > 0 {
+        REFLECTION_VERDICT_PARTIAL
+    } else {
+        REFLECTION_VERDICT_FAILURE
+    };
+    let mut findings = vec![format!("{done}/{total} 子任务完成")];
+    if let Some(reason) = review_rejection {
+        findings.push(format!("评审未通过：{}", truncate(reason, 120)));
+    }
+    if replans > 0 {
+        findings.push(format!("累计 {replans} 次重规划"));
+    }
+    if tool_corrections > 0 {
+        findings.push(format!("工具失败自纠错 {tool_corrections} 次"));
+    }
+    findings.extend_from_slice(extra_findings);
+    let lesson = match verdict {
+        REFLECTION_VERDICT_SUCCESS if replans == 0 => "首轮即达成目标，可沉淀为计划模板候选".to_owned(),
+        REFLECTION_VERDICT_SUCCESS => "经自修复后达成目标，保留失败诊断以避免同类返工".to_owned(),
+        REFLECTION_VERDICT_PARTIAL => "仍有未完成或评审不通过的子任务，下轮优先缩小范围并针对失败点改动方法".to_owned(),
+        _ => "本轮未达成目标，下轮重新分解并优先使用只读诊断子任务".to_owned(),
+    };
+    store
+        .save_agent_reflection(
+            code,
+            round,
+            goal,
+            verdict,
+            quality,
+            findings,
+            &lesson,
+        )
+        .ok()
 }
 
 fn normalize_memory_scope(scope: &str) -> String {

@@ -59,6 +59,9 @@ pub fn dispatch(args: &[String]) -> i32 {
         "skills" => cmd_skills(&parsed),
         "skill" => cmd_skill(&parsed),
         "replans" => cmd_replans(&parsed),
+        "reflections" => cmd_reflections(&parsed),
+        "templates" => cmd_templates(&parsed),
+        "template" => cmd_template(&parsed),
         other => {
             eprintln!("unknown command: {other}");
             usage();
@@ -781,6 +784,91 @@ fn cmd_replans(parsed: &Parsed) -> i32 {
     }
 }
 
+fn cmd_reflections(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let limit = parsed
+        .value("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    match store.list_agent_reflections(parsed.positionals.first().map(String::as_str), limit) {
+        Ok(reflections) => {
+            print_json(&json!({"count": reflections.len(), "reflections": reflections}));
+            0
+        }
+        Err(e) => {
+            eprintln!("reflections: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_templates(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.list_agent_plan_templates(parsed.has("enabled-only"), parsed.value("tenant")) {
+        Ok(templates) => {
+            print_json(&json!({"count": templates.len(), "templates": templates}));
+            0
+        }
+        Err(e) => {
+            eprintln!("templates: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_template(parsed: &Parsed) -> i32 {
+    let Some(action) = parsed.positionals.first().map(String::as_str) else {
+        eprintln!("template requires enable|disable|delete");
+        return 2;
+    };
+    let Some(id) = parsed.positionals.get(1) else {
+        eprintln!("template {action} requires ID");
+        return 2;
+    };
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let result = match action {
+        "enable" => store.set_agent_plan_template_enabled(id, true),
+        "disable" => store.set_agent_plan_template_enabled(id, false),
+        "delete" => store.delete_agent_plan_template(id),
+        other => {
+            eprintln!("unknown template action: {other}");
+            return 2;
+        }
+    };
+    match result {
+        Ok(true) => {
+            print_json(&json!({"ok": true, "template": id, "action": action}));
+            0
+        }
+        Ok(false) => {
+            eprintln!("template not found: {id}");
+            1
+        }
+        Err(e) => {
+            eprintln!("template {action}: {e}");
+            1
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
@@ -811,6 +899,8 @@ pub fn usage() {
          memory search|list|save|delete  manage cross-task memory ledger\n  \
          skills [--enabled-only] / skill enable|disable|delete NAME\n  \
          replans CODE                    print adaptive replan ledger as JSON\n  \
+         reflections [CODE] [--limit N]  print structured self-reflections\n  \
+         templates [--enabled-only] [--tenant T] / template enable|disable|delete ID\n  \
          --version | -h               print version / this help"
     );
 }

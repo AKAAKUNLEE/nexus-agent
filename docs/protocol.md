@@ -178,7 +178,7 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
 - **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
 - **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
-- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M8 起当前 9）。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M9 起当前 10）。
 
 ### 安全与可运维性（M4，schema v6）
 
@@ -255,3 +255,17 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 | `/api/replans` | GET | 查询基础任务码的自适应重规划账本（`code`，多租户校验任务归属） |
 
 CLI：`nexus-server adaptive|memory|skills|skill|replans`；MCP：`adaptive_run`、`memory_search`、`memory_save`、`skills_list`、`skill_enable`、`replans_list`。`nexus-server doctor` 新增 `agent_memory`（记忆/经验/重规划数）与 `agent_skills`（沉淀数/待审批数，有待审批为 warn）检查。
+
+### 认知闭环与计划模板复用（M9，schema v10）
+
+- **Schema v10**：新增 `agent_reflections`（`task_code`、`round`、`goal`、`verdict`、`quality`、`findings_json`、`lesson`、`created_ms`）与 `agent_plan_templates`（`pattern_key`、`tags_json`、`dag_json`、`required_perms`、`scope`、`tenant_id`、`success_count`、`hits`、`enabled`）。
+- **自我反思**：每轮自适应运行后依据子任务完成率、评审结论、重规划次数与工具自纠错次数生成结构化反思，写 `adaptive.reflection` 审计并把教训注入下一轮 `repair_diagnosis`。
+- **计划模板复用**：成功轨迹提炼候选模板，一律 `enabled=false`；显式审批启用后，规划器按关键词/标签命中并复用其 DAG（仍走 `TASK-CARD/v1` 协议校验、计划审批、角色权限位与工具门禁，非法模板自动回退）。多租户模式强制 `tenant` 作用域隔离。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/reflections` | GET | 查询反思账本（`code`、`limit`；多租户校验任务归属与可见性） |
+| `/api/templates` | GET | 列出计划模板（`enabled_only=true` 只看已启用，多租户按租户过滤） |
+| `/api/templates/enable` | POST | 显式审批启用/停用模板（`{"id", "enabled"}`，member 403，跨租户 403） |
+
+CLI：`nexus-server reflections [CODE] [--limit N]`、`templates [--enabled-only] [--tenant T]`、`template enable|disable|delete ID`；MCP：`reflections_list`、`templates_list`、`template_enable`（工具面共 20 个）。`nexus-server doctor` 新增 `agent_cognition`（反思数与模板数/待审批数）检查。

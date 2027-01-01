@@ -174,6 +174,10 @@ fn tools_list_exposes_console_tool_surface() {
             "skills_list",
             "skill_enable",
             "replans_list",
+            // M9 认知闭环工具面
+            "reflections_list",
+            "templates_list",
+            "template_enable",
             // T8 控制台工具面
             "tasks",
             "task_cancel",
@@ -1018,7 +1022,7 @@ fn degraded_session_serves_protocol_and_rejects_tasks() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
     )
     .expect("resp");
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 20);
 
     // 任务类工具明确回绝并带上原因（同步，不派发 worker）。
     for (id, name, args) in [

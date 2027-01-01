@@ -1010,6 +1010,9 @@ impl Server {
             ("GET", "/api/skills") => self.api_skills_list(stream, req),
             ("POST", "/api/skills/enable") => self.api_skill_enable(stream, req, principal),
             ("GET", "/api/replans") => self.api_replans(stream, req, principal),
+            ("GET", "/api/reflections") => self.api_reflections(stream, req, principal),
+            ("GET", "/api/templates") => self.api_templates_list(stream, req, principal),
+            ("POST", "/api/templates/enable") => self.api_template_enable(stream, req, principal),
             ("GET", "/api/usage") => {
                 if self.multi_tenant {
                     let value = match usage_summary_json_for_tenant(store, &principal.tenant_id) {
@@ -1578,6 +1581,93 @@ impl Server {
                 200,
                 &json!({"count": replans.len(), "replans": replans}),
             ),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_reflections(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let code = req.query("code");
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50);
+        if self.multi_tenant
+            && let Some(code) = code
+            && !self.visible_task(principal, code).unwrap_or(false)
+        {
+            return json_error(stream, 403, "task belongs to another tenant");
+        }
+        match self.store.list_agent_reflections(code, limit) {
+            Ok(mut reflections) => {
+                if self.multi_tenant {
+                    reflections.retain(|r| self.visible_task(principal, &r.task_code).unwrap_or(false));
+                }
+                write_json(
+                    stream,
+                    200,
+                    &json!({"count": reflections.len(), "reflections": reflections}),
+                )
+            }
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_templates_list(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let enabled_only = req
+            .query("enabled_only")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let tenant = self.multi_tenant.then_some(principal.tenant_id.as_str());
+        match self.store.list_agent_plan_templates(enabled_only, tenant) {
+            Ok(templates) => write_json(
+                stream,
+                200,
+                &json!({"count": templates.len(), "templates": templates}),
+            ),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_template_enable(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        if self.multi_tenant && principal.role == ROLE_MEMBER {
+            return json_error(stream, 403, "member cannot approve plan templates");
+        }
+        let body: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return json_error(stream, 400, &format!("invalid json: {e}")),
+        };
+        let Some(id) = body.get("id").and_then(Value::as_str) else {
+            return json_error(stream, 400, "id is required");
+        };
+        if self.multi_tenant {
+            let allowed = self
+                .store
+                .list_agent_plan_templates(false, Some(principal.tenant_id.as_str()))
+                .unwrap_or_default()
+                .iter()
+                .any(|t| t.id == id);
+            if !allowed {
+                return json_error(stream, 403, "template belongs to another tenant");
+            }
+        }
+        let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+        match self.store.set_agent_plan_template_enabled(id, enabled) {
+            Ok(true) => write_json(stream, 200, &json!({"ok": true, "id": id, "enabled": enabled})),
+            Ok(false) => json_error(stream, 404, "template not found"),
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }

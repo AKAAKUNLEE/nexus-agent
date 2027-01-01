@@ -390,6 +390,58 @@ impl Session {
                         .map_err(|e| e.to_string()),
                 )))
             }
+            "reflections_list" => {
+                let code = str_param(&args, "code");
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_agent_reflections(code, limit)
+                        .map(|reflections| {
+                            json!({"count": reflections.len(), "reflections": reflections})
+                        })
+                        .map_err(|e| e.to_string()),
+                )))
+            }
+            "templates_list" => {
+                let enabled_only = args
+                    .get("enabled_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let tenant = str_param(&args, "tenant_id").map(str::to_owned);
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_agent_plan_templates(enabled_only, tenant.as_deref())
+                        .map(|templates| {
+                            json!({"count": templates.len(), "templates": templates})
+                        })
+                        .map_err(|e| e.to_string()),
+                )))
+            }
+            "template_enable" => {
+                let Some(template_id) = str_param(&args, "id") else {
+                    return Some(Outgoing::Frame(error_response(
+                        id,
+                        -32602,
+                        "missing params.arguments.id",
+                    )));
+                };
+                let enabled = args
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .set_agent_plan_template_enabled(template_id, enabled)
+                        .map(|ok| json!({"ok": ok, "id": template_id, "enabled": enabled}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
             other => Some(Outgoing::Frame(error_response(
                 id,
                 -32602,
@@ -1168,6 +1220,41 @@ pub fn mcp_tool_specs() -> Vec<Value> {
                     "code": { "type": "string" }
                 },
                 "required": ["code"]
+            }
+        }),
+        // --- M9 认知闭环工具面 ---
+        json!({
+            "name": "reflections_list",
+            "description": "查询每轮结构化自我反思账本（可按任务码过滤）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "templates_list",
+            "description": "列出沉淀的计划模板（默认 enabled=false，须显式审批启用）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enabled_only": { "type": "boolean" },
+                    "tenant_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "template_enable",
+            "description": "显式审批启用/停用计划模板（复用仍走协议校验、计划审批与权限门禁）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "enabled": { "type": "boolean" }
+                },
+                "required": ["id"]
             }
         }),
         // --- T8 控制台工具面 ---

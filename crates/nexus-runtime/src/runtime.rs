@@ -20,7 +20,8 @@ use nexus_protocol::{
     Usage,
 };
 use nexus_store::{
-    AgentExperienceInput, AgentMemory, AgentReplan, AgentSkill, OUTCOME_FAILURE, Store,
+    AgentExperienceInput, AgentMemory, AgentPlanTemplate, AgentReflection, AgentReplan, AgentSkill,
+    OUTCOME_FAILURE, Store,
 };
 use nexus_tools::ToolHost;
 use serde_json::{Value, json};
@@ -34,8 +35,8 @@ use crate::config::RuntimeConfig;
 use crate::error::{Result, RuntimeError};
 use crate::executor::{RuntimeExecutor, TaskContext};
 use crate::planner::{
-    AdaptiveOptions, DynamicPlanner, RepairDiagnosis, failure_diagnosis, record_success_learning,
-    review_rejected, short_hash,
+    AdaptiveOptions, DynamicPlanner, RepairDiagnosis, distill_plan_template, failure_diagnosis,
+    record_success_learning, review_rejected, short_hash, write_reflection,
 };
 use crate::roles::{RiskLevel, RoleTable, risk_of};
 
@@ -60,6 +61,10 @@ pub struct AdaptiveOutcome {
     pub replans: Vec<AgentReplan>,
     pub memories_used: Vec<AgentMemory>,
     pub skills_distilled: Vec<AgentSkill>,
+    /// 每轮结构化自我反思账本（M9）。
+    pub reflections: Vec<AgentReflection>,
+    /// 成功后沉淀的候选计划模板（默认待审批启用，M9）。
+    pub templates_distilled: Vec<AgentPlanTemplate>,
 }
 
 /// 运行结果：调度报告 + 任务级 RESULT-BLOCK + 计划审批决定。
@@ -171,6 +176,8 @@ impl Runtime {
         let planner = DynamicPlanner::new(Some(self.store.clone()), Some(self.router.clone()));
         let mut runs = Vec::new();
         let mut replans = Vec::new();
+        let mut reflections: Vec<AgentReflection> = Vec::new();
+        let mut templates_distilled = Vec::new();
         let mut diagnosis: Option<RepairDiagnosis> = None;
         let mut review_rounds = 0u8;
         let total_rounds = 1 + options.max_replans as usize;
@@ -194,11 +201,19 @@ impl Runtime {
             card.constraints = constraints.clone();
             card.approval_policy = approval_policy;
             let brief = hints.brief(1200);
+            let mut diagnosis_text = diagnosis
+                .as_ref()
+                .map(|d| format!("{}: {}", d.trigger, d.reason));
+            if options.reflect && let Some(last) = reflections.last() {
+                let prefix = diagnosis_text.as_deref().unwrap_or("");
+                diagnosis_text = Some(format!(
+                    "{prefix}\n[自我反思] {}（质量 {:.2}）",
+                    last.lesson, last.quality
+                ));
+            }
             let extra = AdaptiveContext {
                 memory_brief: brief.clone(),
-                repair_diagnosis: diagnosis
-                    .as_ref()
-                    .map(|d| format!("{}: {}", d.trigger, d.reason)),
+                repair_diagnosis: diagnosis_text,
                 options: options.clone(),
             };
             let _ = self.store.append_audit(
@@ -216,24 +231,76 @@ impl Runtime {
                     })).collect::<Vec<_>>(),
                     "memories": hints.memories.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
                     "skills": hints.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                    "templates": hints.templates.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
                 }),
             );
 
             let outcome = self.run_with(&card, &extra)?;
             let run_status = outcome.result.status;
             runs.push(outcome);
+            let report = &runs.last().expect("just pushed").report;
+            let review_rejection = if run_status == ResultStatus::Done {
+                review_rejected(&self.store, &code)
+            } else {
+                None
+            };
+            let tool_corrections = self
+                .store
+                .query_audit(Some(&code), Some("tool.self_correct"), 500)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            if options.reflect
+                && let Some(refl) = write_reflection(
+                    &self.store,
+                    &code,
+                    round as i64,
+                    goal,
+                    report.done,
+                    report.total,
+                    report.failed,
+                    replans.len(),
+                    tool_corrections,
+                    review_rejection.as_deref(),
+                    &[],
+                )
+            {
+                let _ = self.store.append_audit(
+                    "adaptive.reflection",
+                    Some(&code),
+                    None,
+                    Some("runtime"),
+                    &json!({
+                        "round": round,
+                        "verdict": refl.verdict,
+                        "quality": refl.quality,
+                        "findings": refl.findings,
+                        "lesson": refl.lesson,
+                    }),
+                );
+                reflections.push(refl);
+            }
 
             if run_status == ResultStatus::Done {
-                match review_rejected(&self.store, &code) {
+                match review_rejection {
                     None => {
                         let used_tools = self.used_tools(&code);
                         let skills = record_success_learning(&self.store, goal, &code, options, &used_tools);
+                        if let Some(tpl) = hints.templates.first() {
+                            let _ = self.store.record_agent_plan_template_success(&tpl.id);
+                        }
+                        if let Some(tpl) = distill_plan_template(&self.store, goal, &card, options) {
+                            templates_distilled.push(tpl);
+                        }
                         let _ = self.store.append_audit(
                             "adaptive.done",
                             Some(&code),
                             None,
                             Some("runtime"),
-                            &json!({"round": round, "skills_distilled": skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>()}),
+                            &json!({
+                                "round": round,
+                                "skills_distilled": skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                                "templates_distilled": templates_distilled.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+                            }),
                         );
                         return Ok(AdaptiveOutcome {
                             base_code: base_code.clone(),
@@ -244,6 +311,8 @@ impl Runtime {
                             replans,
                             memories_used: hints.memories,
                             skills_distilled: skills,
+                            reflections,
+                            templates_distilled,
                         });
                     }
                     Some(rejection) if review_rounds < options.max_review_rounds => {
@@ -277,6 +346,8 @@ impl Runtime {
                             replans,
                             memories_used: hints.memories,
                             skills_distilled: Vec::new(),
+                            reflections,
+                            templates_distilled,
                         });
                     }
                 }
@@ -309,6 +380,8 @@ impl Runtime {
             replans,
             memories_used: Vec::new(),
             skills_distilled: Vec::new(),
+            reflections,
+            templates_distilled,
         })
     }
 

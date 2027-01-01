@@ -113,3 +113,13 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 34 | CLI/MCP/HTTP 三接口面、doctor 智能层检查、schema v9 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`tests/m8_http.rs`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
 
 运维提示：`nexus-server adaptive --goal "..."` 可直接从自然语言执行；沉淀技能默认待审批，`nexus-server skills` 查看、`nexus-server skill enable <NAME>` 或 `POST /api/skills/enable` 显式启用。多租户模式下记忆写入与自适应执行强制租户作用域，`doctor` 对待审批技能返回 warn。
+
+## M9 认知闭环与管理后台智能层（v0.10.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 35 | Schema v10：`agent_reflections` / `agent_plan_templates` 迁移幂等、反思 append-only、计划模板默认 `enabled=0` 须审批启用、租户作用域隔离 | 通过 | `migrate.rs`、`agent_cognition_repo.rs::reflections_and_templates_require_approval_and_tenant_scope` |
+| 36 | 每轮结构化自我反思并注入下一轮修复；已审批计划模板复用（协议校验回退、命中/成功计数）；权限位与审批门禁不变 | 通过 | `planner.rs::write_reflection`、`distill_plan_template`、`template_dag`、`runtime.rs::run_adaptive`、`crates/nexus-runtime/tests/m9_cognition.rs`（4 项） |
+| 37 | CLI/MCP/HTTP 三接口面、管理后台「智能层」页、`doctor` 认知检查、schema v10 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m9_http_reflections_templates_and_rbac`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
+
+运维提示：`nexus-server reflections [CODE]` 查看每轮结论/质量/教训，`nexus-server templates` 列出候选计划模板，`nexus-server template enable <ID>` 或 `POST /api/templates/enable` 显式审批（member 403）。模板复用不绕过计划审批与工具门禁；`/admin` 新增「智能层」页统一呈现记忆、技能审批、模板审批、反思与重规划账本。

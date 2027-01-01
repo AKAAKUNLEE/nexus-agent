@@ -617,7 +617,7 @@ fn parse_tags(raw: &str) -> Vec<String> {
 }
 
 /// 查询切词：ASCII 字母数字下划线连续段 + 中文 2-gram。
-fn query_tokens(query: &str) -> Vec<String> {
+pub(crate) fn query_tokens(query: &str) -> Vec<String> {
     let lower = query.to_lowercase();
     let mut tokens: Vec<String> = Vec::new();
     let mut ascii = String::new();
@@ -658,7 +658,7 @@ fn push_cjk_ngrams(cjk: &str, tokens: &mut Vec<String>) {
 }
 
 /// 返回命中 token 数（归一化到 [0,1]）；标签整体包含查询片段也算命中。
-fn score_text(tokens: &[String], fields: &[String]) -> f64 {
+pub(crate) fn score_text(tokens: &[String], fields: &[String]) -> f64 {
     if tokens.is_empty() || fields.is_empty() {
         return 0.0;
     }
@@ -695,7 +695,7 @@ mod tests {
     #[test]
     fn memory_crud_search_and_hits() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 9);
+        assert_eq!(store.user_version().expect("version"), 10);
         store
             .save_agent_memory(mem("m1", "SQLite 备份", "先 WAL 检查点再在线备份", &["sqlite", "backup"], MEMORY_SCOPE_GLOBAL, ""))
             .expect("save");

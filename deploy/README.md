@@ -1,4 +1,4 @@
-# 部署样例（M6-C / M7-C / M8-D）
+# 部署样例（M6-C / M7-C / M8-D / M9-C）
 
 `deploy/` 提供三种常见部署形态，均围绕同一个 `nexus-server` 内核展开：
 
@@ -55,3 +55,9 @@ M8 起 `doctor` 额外检查 `agent_memory`（记忆/经验/重规划账本规�
 自适应执行经 `POST /api/adaptive` 受理（异步 202，返回基础任务码），
 记忆/技能经 `/api/memories`、`/api/skills`、`/api/skills/enable` 管理；
 多租户模式下记忆强制租户作用域，技能启用要求 owner/admin 权限。
+
+M9 起 `doctor` 额外检查 `agent_cognition`（反思数与计划模板数/待审批数）。
+`/api/reflections`、`/api/templates`、`/api/templates/enable` 管理反思与计划模板审批；
+管理后台 `/admin` 的「智能层」页汇总展示记忆、技能审批、模板审批、反思与重规划账本。
+计划模板默认 `enabled=false`，须经 owner/admin 显式审批后才可被规划器复用。
+
