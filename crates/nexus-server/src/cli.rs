@@ -30,7 +30,7 @@ use nexus_runtime::{LoopOptions, LoopOutcome};
 use serde_json::{Value, json};
 
 use crate::engine::{Engine, EngineOptions, GateChoice};
-use crate::workbench::{ApprovalDecisionRequest, Workbench};
+use crate::workbench::{ApprovalDecisionRequest, AssistantMode, Workbench};
 
 const VALUE_FLAGS: &[&str] = &[
     "goal",
@@ -39,6 +39,7 @@ const VALUE_FLAGS: &[&str] = &[
     "config",
     "privacy",
     "approval",
+    "mode",
     "gate",
     "verify",
     "shell-allow",
@@ -268,8 +269,19 @@ fn build_loop_options(parsed: &Parsed) -> Result<LoopOptions, String> {
     };
     options.model = parsed.value("model").map(str::to_owned);
     options.resume = parsed.has("resume");
+    let mode = match parsed.value("mode") {
+        None => AssistantMode::Normal,
+        Some(raw) => AssistantMode::parse(raw)
+            .ok_or_else(|| format!("invalid --mode: {raw} (expected normal|plan|ask)"))?,
+    };
+    options.authorized = mode.authorized();
+    options.mode_directive = Some(mode.directive().to_owned());
     if let Some(v) = parsed.value("verify") {
-        options.verify_command = v.split_whitespace().map(str::to_owned).collect();
+        options.verify_command = if mode.allows_verify() {
+            v.split_whitespace().map(str::to_owned).collect()
+        } else {
+            Vec::new()
+        };
     }
     let mut budget = Budget::default();
     if let Some(v) = parsed.value("budget-tokens") {
@@ -1191,6 +1203,7 @@ pub fn usage() {
          common options:\n  \
          --workspace DIR --db PATH --config PATH --model NAME\n  \
          --privacy local|byok|cloud --approval on-high-risk|always|never\n  \
+         --mode normal|plan|ask (对话助手模式：普通/计划/问答)\n  \
          --gate tty|auto|deny|channel --yes --verify \"CMD ARGS\" --verify-timeout SECS\n  \
          --shell-allow \"cargo,python,git\" --max-tool-rounds N --approval-timeout SECS\n  \
          --budget-tokens N --budget-cost-micros N --session ID --resume --json\n  \

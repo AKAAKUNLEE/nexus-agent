@@ -87,6 +87,8 @@ pub struct LoopOptions {
     pub model: Option<String>,
     /// 用户指定的验证命令（argv）；最终收口以退出码为硬证据。
     pub verify_command: Vec<String>,
+    /// 壳层注入的模式行为约束（普通 / 计划 / 问答），追加到系统提示。
+    pub mode_directive: Option<String>,
     /// 续接既有会话记录（跳过重复注入 system 提示）。
     pub resume: bool,
 }
@@ -104,6 +106,7 @@ impl LoopOptions {
             budget: Budget::default(),
             model: None,
             verify_command: Vec::new(),
+            mode_directive: None,
             resume: false,
         }
     }
@@ -790,6 +793,11 @@ impl<'a> LoopRun<'a> {
             if map.is_empty() { "（空）" } else { &map },
             if rules.trim().is_empty() { "（无）" } else { &rules },
         );
+        if let Some(directive) = self.options.mode_directive.as_deref()
+            && !directive.trim().is_empty()
+        {
+            prompt.push_str(&format!("\n当前会话模式约束：\n{directive}\n"));
+        }
         if !self.options.verify_command.is_empty() {
             prompt.push_str(&format!(
                 "\n最终收口验证命令（由用户指定，内核将据退出码硬判定）：`{}`\n",

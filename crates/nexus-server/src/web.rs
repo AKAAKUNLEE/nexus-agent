@@ -513,53 +513,98 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NexusAgent Workbench</title>
 <style>
-:root{--bg:#0f1117;--panel:#171a23;--line:#2a2f3d;--text:#e6e9f2;--muted:#939bb0;--accent:#5b8cff;--ok:#3ddc97;--warn:#ffb454;--err:#ff6b6b}
+:root{--bg:#0f1117;--panel:#171a23;--line:#2a2f3d;--text:#e6e9f2;--muted:#939bb0;--accent:#5b8cff;--ok:#3ddc97;--warn:#ffb454;--err:#ff6b6b;--assistant-w:380px;--header-h:53px}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,Segoe UI,sans-serif}
-header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-height:var(--header-h);padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
 header b{font-size:16px}header small{color:var(--muted);margin-left:12px}.head-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.meta{color:var(--muted);font-size:12px}
-.grid{display:grid;grid-template-columns:300px 1fr 290px;height:calc(100vh - 53px)}
+.main{display:grid;grid-template-columns:280px minmax(0,1fr);height:calc(100vh - var(--header-h));margin-right:var(--assistant-w)}
 .col{border-right:1px solid var(--line);padding:14px;overflow:auto}.col:last-child{border-right:0}
+#assistant{position:fixed;top:var(--header-h);right:0;bottom:0;width:var(--assistant-w);border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;padding:14px;z-index:10}
+#assistant h2{display:flex;align-items:center;justify-content:space-between;margin:0 0 10px}
 h2{margin:0 0 10px;font-size:13px;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
 input,textarea,button{font:inherit;color:var(--text);background:#10131b;border:1px solid var(--line);border-radius:6px;padding:7px 9px}
 textarea{width:100%;height:60px;resize:vertical}input{width:100%}
 button{cursor:pointer;background:#222838}button:hover{border-color:var(--accent)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 button.danger{background:#3a2028;border-color:#6b3542;color:#ffb3b3}
-form{display:grid;gap:8px;margin-bottom:14px}.row{display:flex;gap:8px}.row>*{flex:1}
+.modes{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px}
+button.mode{padding:6px 4px;font-size:12px;text-align:center;background:#10131b}
+button.mode.active{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.mode-hint{color:var(--muted);font-size:12px;margin-bottom:10px;min-height:36px}
+.chat{flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;padding:10px;background:#10131b;border:1px solid var(--line);border-radius:8px;min-height:120px}
+.bubble{max-width:94%;border:1px solid var(--line);border-radius:8px;padding:8px 10px;white-space:pre-wrap;word-break:break-word;font-size:13px}
+.bubble.user{align-self:flex-end;background:#1f2a44;border-color:#33508c}
+.bubble.assistant{align-self:flex-start;background:#171a23}
+.bubble.system{align-self:center;color:var(--muted);text-align:center;border-style:dashed}
+.bubble .who{display:block;font-size:11px;color:var(--muted);margin-bottom:3px}
+.composer{display:grid;gap:8px;margin-top:10px}
+.composer textarea{height:76px}
+.row{display:flex;gap:8px}.row>*{flex:1}
 .item{border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:8px;cursor:pointer;background:#131620}
 .item.active{border-color:var(--accent)}.item .meta{color:var(--muted);font-size:12px}
 .badge{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;border:1px solid var(--line)}
 .badge.done{color:var(--ok)}.badge.running{color:var(--accent)}.badge.failed{color:var(--err)}.badge.cancelled{color:var(--warn)}
-.log{font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;background:#10131b;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:calc(100vh - 220px);overflow:auto}
+.log{font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;background:#10131b;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:calc(100vh - 420px);overflow:auto}
 .empty{color:var(--muted)}
-@media (max-width:860px){.grid{grid-template-columns:1fr;height:auto}.col{border-right:0;border-bottom:1px solid var(--line)}.log{max-height:50vh}}
+@media (max-width:860px){.main{grid-template-columns:1fr;margin-right:0;height:auto}.col{border-right:0;border-bottom:1px solid var(--line)}#assistant{position:static;width:auto;height:auto;border-left:0;border-top:1px solid var(--line)}.chat{max-height:50vh}.log{max-height:50vh}}
 </style>
 </head>
 <body>
 <header><div><b>NexusAgent Workbench</b><small id="doctor">loading doctor...</small></div><div class="head-right"><small>阶段三 · IDE / 移动云端 / 企业级治理</small><input id="token" type="password" placeholder="Bearer token（多租户模式）" style="width:190px"></div></header>
-<div class="grid">
+<div class="main">
   <div class="col">
     <div id="me" class="meta"></div>
-    <h2>新建任务</h2>
-    <form id="newForm">
-      <textarea id="goal" placeholder="描述目标，例如：修复 test_calc.py 直到通过" required></textarea>
-      <div class="row"><input id="verify" placeholder="验证命令（可选）"></div>
-      <button class="primary" type="submit">启动自主循环</button>
-    </form>
     <h2>任务列表</h2><div id="sessions"></div>
   </div>
   <div class="col">
     <h2>会话事件 / 审计 <span id="selected" class="muted"></span></h2>
     <div id="events" class="log"><span class="empty">选择一个任务查看事件流</span></div>
-  </div>
-  <div class="col">
-    <h2>待决审批</h2><div id="approvals"><span class="empty">暂无待决审批</span></div>
+    <h2 style="margin-top:14px">待决审批</h2><div id="approvals"><span class="empty">暂无待决审批</span></div>
   </div>
 </div>
+<aside id="assistant" data-mode="normal" aria-label="对话助手">
+  <h2><span>对话助手</span><span id="modeBadge" class="badge">普通模式</span></h2>
+  <div id="modeTabs" class="modes" role="tablist" aria-label="助手模式">
+    <button type="button" class="mode active" data-mode="normal" role="tab" aria-selected="true">普通模式</button>
+    <button type="button" class="mode" data-mode="plan" role="tab" aria-selected="false">计划模式</button>
+    <button type="button" class="mode" data-mode="ask" role="tab" aria-selected="false">问答模式</button>
+  </div>
+  <div id="modeHint" class="mode-hint">自主读写与执行，按审批门禁与验证证据收口。</div>
+  <div id="chat" class="chat" aria-live="polite"><div class="bubble system">选择模式并输入目标，助手对话将在此显示。</div></div>
+  <form id="chatForm" class="composer">
+    <textarea id="chatInput" placeholder="描述目标或提出问题，Enter 发送 / Shift+Enter 换行" required></textarea>
+    <div id="verifyRow" class="row"><input id="chatVerify" placeholder="验证命令（可选，仅普通模式）"></div>
+    <button class="primary" type="submit">发送到助手</button>
+  </form>
+</aside>
 <script>
 const $ = id => document.getElementById(id);
-let selected = null, cursor = 0;
-const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const MODES = {
+  normal: {label:'普通模式', hint:'自主读写与执行，按审批门禁与验证证据收口。'},
+  plan:   {label:'计划模式', hint:'只读分析并输出实施计划，不修改工作区、不执行命令。'},
+  ask:    {label:'问答模式', hint:'仅基于对话与项目规则答疑，不调用任何工具。'}
+};
+let selected = null, cursor = 0, mode = localStorage.getItem('nexus.assistant.mode') || 'normal', lastChatSig = '';
+const sessionModes = {};
+if(!MODES[mode]) mode = 'normal';
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function setMode(m){
+  if(!MODES[m]) return;
+  mode = m;
+  localStorage.setItem('nexus.assistant.mode', m);
+  $('assistant').dataset.mode = m;
+  $('modeBadge').textContent = MODES[m].label;
+  $('modeHint').textContent = MODES[m].hint;
+  $('verifyRow').style.display = m === 'normal' ? '' : 'none';
+  document.querySelectorAll('#modeTabs button').forEach(b => {
+    const on = b.dataset.mode === m;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  lastChatSig = '';
+  refreshChat();
+}
+document.querySelectorAll('#modeTabs button').forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
 async function api(path, opts){
   opts = opts || {};
   const token = $('token').value.trim();
@@ -585,15 +630,51 @@ async function refreshSessions(){
     ${s.status==='running'?`<button class="danger" onclick="event.stopPropagation();cancelSession('${esc(s.id)}')">取消</button>`:''}
   </div>`).join('') : '<span class="empty">暂无任务</span>';
 }
-async function select(id){selected = id; cursor = 0; $('selected').textContent = id; await refreshEvents(); refreshSessions();}
+async function select(id){
+  selected = id; cursor = 0; lastChatSig = '';
+  $('selected').textContent = id;
+  $('events').innerHTML = '';
+  await refreshEvents(); await refreshChat(); refreshSessions();
+}
 async function refreshEvents(){
   if(!selected){return;}
   const d = await api(`/api/events/stream?session_id=${encodeURIComponent(selected)}&after_seq=${cursor}&limit=200`);
-  if(d && d.length){cursor = d[d.length-1].seq; const box = $('events');
-    if($('events').querySelector('.empty')) box.innerHTML='';
-    box.insertAdjacentHTML('beforeend', d.map(e => `<div>[${esc(e.kind)}] ${esc(JSON.stringify(e.payload))}</div>`).join(''));
+  if(d && d.length){
+    cursor = d[d.length-1].seq;
+    const box = $('events');
+    if(box.querySelector('.empty')) box.innerHTML = '';
+    d.forEach(e => {
+      if(e.kind === 'assistant_mode' && e.payload && e.payload.mode){
+        sessionModes[e.session_id || selected] = e.payload.mode;
+        lastChatSig = '';
+      }
+      box.insertAdjacentHTML('beforeend', `<div>[${esc(e.kind)}] ${esc(JSON.stringify(e.payload))}</div>`);
+    });
     box.scrollTop = box.scrollHeight;
   }
+}
+async function refreshChat(){
+  const box = $('chat');
+  if(!selected){
+    const sig = 'welcome:' + mode;
+    if(lastChatSig !== sig){
+      box.innerHTML = `<div class="bubble system">当前模式：${esc(MODES[mode].label)}。选择模式并输入目标，助手对话将在此显示。</div>`;
+      lastChatSig = sig;
+    }
+    return;
+  }
+  const d = await api(`/api/sessions/${encodeURIComponent(selected)}/transcript`);
+  const items = Array.isArray(d) ? d : [];
+  const last = items.length ? items[items.length-1] : {};
+  const sig = [selected, mode, sessionModes[selected] || '', items.length, last.content ? last.content.length : 0].join(':');
+  if(sig === lastChatSig) return;
+  lastChatSig = sig;
+  const sm = sessionModes[selected];
+  let html = sm && MODES[sm] ? `<div class="bubble system">当前会话模式：${esc(MODES[sm].label)}</div>` : '';
+  const bubbles = items.filter(t => t.role === 'user' || t.role === 'assistant')
+    .map(t => `<div class="bubble ${t.role === 'user' ? 'user' : 'assistant'}"><span class="who">${t.role === 'user' ? '你' : '助手'} · ${new Date(t.ts_ms).toLocaleTimeString()}</span>${esc(t.content || '')}</div>`);
+  box.innerHTML = bubbles.length ? html + bubbles.join('') : html + '<div class="bubble system">会话已创建，等待助手首轮回复…</div>';
+  box.scrollTop = box.scrollHeight;
 }
 async function refreshApprovals(){
   const d = await api('/api/approvals');
@@ -612,16 +693,25 @@ async function cancelSession(id){
   await api(`/api/sessions/${encodeURIComponent(id)}/cancel`, {method:'POST'});
   refreshSessions();
 }
-$('newForm').addEventListener('submit', async e => {
+$('chatForm').addEventListener('submit', async e => {
   e.preventDefault();
-  const cmd = $('verify').value.trim();
-  const body = {goal:$('goal').value.trim(), source:'web', verify_command: cmd ? cmd.split(/\s+/) : []};
+  const goal = $('chatInput').value.trim();
+  if(!goal) return;
+  const cmd = mode === 'normal' ? $('chatVerify').value.trim() : '';
+  const body = {goal, source:'web', mode, verify_command: cmd ? cmd.split(/\s+/) : []};
   const s = await api('/api/sessions', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  $('goal').value=''; selected = s.id; cursor=0; await refreshSessions(); await refreshEvents();
+  if(!s || !s.id){ $('modeHint').textContent = (s && s.error) ? s.error : '启动失败，请检查 Bearer token 与配额'; return; }
+  $('chatInput').value=''; selected = s.id; cursor=0; lastChatSig='';
+  sessionModes[s.id] = mode;
+  await refreshSessions(); await refreshEvents(); await refreshChat();
 });
-$('token').addEventListener('change', ()=>{selected=null;refreshMe();refreshSessions();refreshApprovals();});
-refreshDoctor(); refreshMe(); refreshSessions(); refreshApprovals();
-setInterval(()=>{refreshSessions();refreshEvents();refreshApprovals();}, 1200);
+$('chatInput').addEventListener('keydown', e => {
+  if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); $('chatForm').requestSubmit(); }
+});
+$('token').addEventListener('change', ()=>{selected=null;lastChatSig='';refreshMe();refreshSessions();refreshApprovals();});
+setMode(mode);
+refreshDoctor(); refreshMe(); refreshSessions(); refreshApprovals(); refreshChat();
+setInterval(()=>{refreshSessions();refreshEvents();refreshChat();refreshApprovals();}, 1200);
 </script>
 </body>
 </html>"#;

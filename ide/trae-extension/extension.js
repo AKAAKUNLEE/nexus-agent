@@ -148,17 +148,28 @@ async function startTask() {
       placeHolder: '例如：修复 calc.py 的 add 实现并通过单元测试',
     });
     if (!goal) return;
-    await send('editor/context', editorContext());
     const cfg = vscode.workspace.getConfiguration('nexusAgent');
+    const modeItems = [
+      { label: '普通模式', value: 'normal', description: '自主读写与执行，按审批与验证收口' },
+      { label: '计划模式', value: 'plan', description: '只读分析并输出实施计划' },
+      { label: '问答模式', value: 'ask', description: '仅答疑，不调用任何工具' },
+    ];
+    const modePick = await vscode.window.showQuickPick(modeItems, {
+      placeHolder: '选择对话助手模式',
+      default: modeItems.find(i => i.value === cfg.get('mode')),
+    });
+    if (!modePick) return;
+    await send('editor/context', editorContext());
     const raw = (cfg.get('verifyCommand') || '').trim();
     const res = await send('session/start', {
       goal,
-      verify_command: raw ? raw.split(/\s+/) : [],
+      mode: modePick.value,
+      verify_command: modePick.value === 'normal' && raw ? raw.split(/\s+/) : [],
     });
     currentSession = res.id;
     status.text = '$(sync~spin) NexusAgent: 运行中';
     output.show(true);
-    output.appendLine(`[session] ${currentSession} 已启动`);
+    output.appendLine(`[session] ${currentSession} 已启动 (${modePick.label})`);
   } catch (err) {
     vscode.window.showErrorMessage(`NexusAgent: ${err.message}`);
   }

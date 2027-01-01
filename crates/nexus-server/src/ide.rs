@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::VERSION;
-use crate::workbench::{ApprovalDecisionRequest, StartRequest, Workbench, approval_json};
+use crate::workbench::{ApprovalDecisionRequest, AssistantMode, StartRequest, Workbench, approval_json};
 
 pub const IDE_PROTOCOL: &str = "nexus-ide/1";
 pub const APPROVAL_NOTICE: &str = "notifications/approval_request";
@@ -210,6 +210,7 @@ pub fn dispatch(
                         "approvalChannel": wb.engine().approval_responder.is_some(),
                         "eventNotifications": true,
                         "verification": true,
+                        "assistantModes": ["normal", "plan", "ask"],
                     },
                 }))
             }
@@ -245,6 +246,18 @@ pub fn dispatch(
                         .collect()
                 })
                 .unwrap_or_default();
+            let mode = match params["mode"].as_str() {
+                None => AssistantMode::Normal,
+                Some(raw) => match AssistantMode::parse(raw) {
+                    Some(m) => m,
+                    None => {
+                        return Some(json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": {"code": -32602, "message": "mode must be normal|plan|ask"}
+                        }));
+                    }
+                },
+            };
             let req = StartRequest {
                 goal,
                 session_id: params["session_id"].as_str().map(str::to_owned),
@@ -253,6 +266,7 @@ pub fn dispatch(
                 tenant_id: None,
                 model: params["model"].as_str().map(str::to_owned),
                 resume: params["resume"].as_bool().unwrap_or(false),
+                mode,
             };
             match wb.start(req) {
                 Ok(row) => {

@@ -206,6 +206,7 @@ impl Engine {
             "workspace_root": self.options.workspace_root,
             "shell_whitelist": self.options.shell_whitelist,
             "approval_policy": self.options.approval_policy,
+            "assistant_modes": ["normal", "plan", "ask"],
             "gate": match self.options.gate {
                 GateChoice::Tty => "tty",
                 GateChoice::AutoApprove => "auto",

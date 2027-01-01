@@ -13,7 +13,7 @@
 |---|---|---|---|
 | **阶段一（v1.0.0，已发布）** | 去 DAG 最小内核：协议 v2、最小 SQLite schema v1、四件内置工具（`fs_read`、`fs_write`、`shell_exec`、`http_fetch`）、三层模型路由、审批/预算/预检/沙箱/只追加审计、Claude Code 式交互式终端与单次运行 CLI | 全仓无 DAG 符号残留；`cargo test --workspace` 全绿；`cargo clippy --workspace --all-targets -- -D warnings` 全绿；进程级 e2e 实测「观察→改代码→验证失败→诊断回喂自修→验证通过→REVIEW:PASS」闭环；三平台代码同步与 Release 资产校验通过 | 无 |
 | **阶段二（v1.1.0，已发布）** | WorkBuddy 式多形态外壳：stdio MCP Server、本地 Web 控制台、桌面壳（浏览器 App 模式）共用阶段一内核；任务工作台提供会话列表/状态/取消/事件与审计视图、跨形态 `ChannelGate` 审批通道 | 阶段一验收通过；CLI / MCP / Web 对同一模型脚本的事件流逐项一致；外部审批 UI 通过 `ChannelGate` 闭环（Web 与 MCP 双通道）；工作台可取消运行中会话并查看审计；桌面壳返回同一工作台 UI | 阶段一稳定 |
-| **阶段三（当前，v1.2.0）** | TRAE 式 IDE 原生桥与扩展、移动自适应云端工作台、企业级治理（多租户鉴权、令牌、日配额与用量、合规 CSV 导出、在线备份恢复、管理 API/CLI） | 阶段二验收通过；`nexus-ide/1` 桥完成能力握手、编辑器上下文注入、审批上行/答复与完整事件流；云端多租户 Bearer 鉴权、会话/审计隔离、配额耗尽拒绝、合规 CSV 与在线备份恢复 e2e 全通过；三平台同步与 Release 资产校验通过 | 阶段二稳定 |
+| **阶段三（当前，v1.2.1）** | TRAE 式 IDE 原生桥与扩展、移动自适应云端工作台、企业级治理（多租户鉴权、令牌、日配额与用量、合规 CSV 导出、在线备份恢复、管理 API/CLI） | 阶段二验收通过；`nexus-ide/1` 桥完成能力握手、编辑器上下文注入、审批上行/答复与完整事件流；云端多租户 Bearer 鉴权、会话/审计隔离、配额耗尽拒绝、合规 CSV 与在线备份恢复 e2e 全通过；三平台同步与 Release 资产校验通过 | 阶段二稳定 |
 
 ## 阶段三能力
 
@@ -21,6 +21,7 @@
 - **移动与云端工作台**：单页控制台响应式布局（`@media (max-width:860px)`）+ Bearer 令牌输入与 `/api/me` 用量显示；`serve --multi-tenant` 对 `/api/*` 强制 Bearer 鉴权、按租户隔离会话/审批/事件流；非多租户模式拒绝绑定非回环地址，避免无鉴权暴露。
 - **企业级治理（schema v3）**：租户与状态（active/suspended）、API 令牌（明文仅签发一次，库内仅存 SHA-256）、日会话/token/费用配额与用量账本、只追加管理审计、`GET /api/compliance.csv` 合规导出、SQLite 在线备份/恢复（`rusqlite::backup`，不停服），以及管理员 HTTP API 与 `tenant`/`token`/`quota`/`backup`/`restore`/`compliance` CLI。
 - **同源内核不变**：CLI / MCP / Web / 桌面壳 / IDE 桥全部调用同一个 `TerminalLoop`；无任务卡、子任务或依赖图。
+- **右侧固定对话助手与三模式**：Web/桌面工作台的对话助手固定停靠在页面右侧（`#assistant` `position:fixed; right:0`，窄屏自动转为纵向堆叠），支持**普通模式 / 计划模式 / 问答模式**切换并本地持久化（`nexus.assistant.mode`），同步展示模式说明、模式审计标记与会话对话记录。模式不是纯 UI 标签：`normal` 授权全部工具并允许验证命令；`plan` 仅授予 `read`，忽略验证命令并要求只读输出实施计划；`ask` 授权为空、禁止任何工具调用，仅答疑。同一 `mode` 参数贯通 `POST /api/sessions`、`session_start`（MCP）、`session/start`（IDE）与 `run --mode`，模式变更写入只追加 `assistant_mode` 审计。
 
 ## 阶段二能力（保留）
 
@@ -36,10 +37,10 @@ $env:CARGO_TARGET_DIR = "I:\cargo-target\nexus-agent"   # 选择余量充足的�
 cargo test --workspace --quiet -- --test-threads=1
 cargo clippy --workspace --all-targets -- -D warnings
 
-python scripts/build-release.py   # 产物在 dist/v1.2.0/
+python scripts/build-release.py   # 产物在 dist/v1.2.1/
 ```
 
-发行资产（4 件）：`NexusAgent-1.2.0-Portable.zip`、`NexusAgent-1.2.0-x64-setup.exe`、`nexus-server-1.2.0-x86_64-pc-windows-msvc.exe`、`SHA256SUMS.txt`。
+发行资产（4 件）：`NexusAgent-1.2.1-Portable.zip`、`NexusAgent-1.2.1-x64-setup.exe`、`nexus-server-1.2.1-x86_64-pc-windows-msvc.exe`、`SHA256SUMS.txt`。
 其中 setup 是零外部依赖的自解压安装器，内嵌便携 ZIP_STORED 载荷（含 `ide/trae-extension`），默认安装到 `%LOCALAPPDATA%\NexusAgent`。
 
 ## 快速使用
@@ -91,8 +92,8 @@ HTTP API（单租户）：`GET /api/health`、`GET /api/doctor`、`GET/POST /api
 
 ```powershell
 python scripts/push_all.py "<commit message>"
-python scripts/release_all.py v1.2.0 --stage dist/v1.2.0
-python scripts/verify_release.py v1.2.0 dist/v1.2.0
+python scripts/release_all.py v1.2.1 --stage dist/v1.2.1
+python scripts/verify_release.py v1.2.1 dist/v1.2.1
 ```
 
 凭据来自 `GH_TOKEN`（缺省 `gh auth token`）、`GITEE_TOKEN`、`CNB_TOKEN`，绝不写入仓库。

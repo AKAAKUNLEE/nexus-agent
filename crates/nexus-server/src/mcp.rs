@@ -238,6 +238,7 @@ fn input_schema(name: &str) -> Value {
                 "session_id": {"type": "string"},
                 "verify_command": {"type": "array", "items": {"type": "string"}},
                 "source": {"type": "string"},
+                "mode": {"type": "string", "enum": ["normal", "plan", "ask"]},
                 "model": {"type": "string"},
                 "resume": {"type": "boolean"}
             }

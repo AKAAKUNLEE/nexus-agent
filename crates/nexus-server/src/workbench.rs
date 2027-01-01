@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use nexus_protocol::PermissionSet;
+use nexus_protocol::{Permission, PermissionSet};
 use nexus_runtime::{
     AUDIT_APPROVAL_DECISION, ApprovalDecision, LoopOptions,
 };
@@ -16,10 +16,88 @@ use nexus_store::{
     APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, AuditEntry, SESSION_CANCELLED,
     SESSION_FAILED, SessionRow, TranscriptEntry,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::engine::Engine;
+
+/// 对话助手模式：普通 / 计划 / 问答。
+///
+/// 模式不是纯界面标签：工作台按模式收紧工具授权集、禁用验证命令并向系统提示注入行为约束。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssistantMode {
+    #[default]
+    Normal,
+    Plan,
+    Ask,
+}
+
+impl AssistantMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "normal" => Some(Self::Normal),
+            "plan" => Some(Self::Plan),
+            "ask" => Some(Self::Ask),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Plan => "plan",
+            Self::Ask => "ask",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "普通模式",
+            Self::Plan => "计划模式",
+            Self::Ask => "问答模式",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Normal => "自主读写与执行，按审批门禁与验证证据收口。",
+            Self::Plan => "只读分析并输出实施计划，不修改工作区、不执行命令。",
+            Self::Ask => "仅基于对话与项目规则答疑，不调用任何工具。",
+        }
+    }
+
+    pub fn authorized(self) -> PermissionSet {
+        match self {
+            Self::Normal => PermissionSet::ALL,
+            Self::Plan => PermissionSet::from_permissions(&[Permission::Read]),
+            Self::Ask => PermissionSet::EMPTY,
+        }
+    }
+
+    pub fn allows_verify(self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    pub fn directive(self) -> &'static str {
+        match self {
+            Self::Normal => {
+                "普通模式：可读取、编辑与执行命令以自主完成目标；高风险操作仍须用户审批，\n\
+                 仅在目标完成且验证证据通过时输出 `REVIEW:PASS`。"
+            }
+            Self::Plan => {
+                "计划模式（只读）：只能读取文件与查看工作区，严禁 fs_write / shell_exec / http_fetch 等写入或执行操作。\n\
+                 输出分步骤实施计划、涉及文件、潜在风险与建议验证方式，不得声称已修改或已测试；\n\
+                 计划完整给出后以 `REVIEW:PASS` 收口。"
+            }
+            Self::Ask => {
+                "问答模式（只答不动）：严禁调用任何工具或修改工作区；\n\
+                 仅依据当前对话与已注入的项目规则回答问题，明确区分事实与推测，不虚构未执行的验证结果；\n\
+                 回答完整后以 `REVIEW:PASS` 收口。"
+            }
+        }
+    }
+}
 
 /// 启动一次工作台会话的请求体。
 #[derive(Debug, Clone, Deserialize)]
@@ -38,6 +116,9 @@ pub struct StartRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub resume: bool,
+    /// 对话助手模式，默认 normal。
+    #[serde(default)]
+    pub mode: AssistantMode,
 }
 
 fn default_source() -> String {
@@ -54,6 +135,7 @@ impl StartRequest {
             tenant_id: None,
             model: None,
             resume: false,
+            mode: AssistantMode::Normal,
         }
     }
 }
@@ -109,17 +191,35 @@ impl Workbench {
             .upsert_session_for_tenant(&session_id, &goal, &req.source, tenant, None)
             .map_err(|e| format!("create session: {e}"))?;
 
+        let mode = req.mode;
+        let verify_command = if mode.allows_verify() {
+            req.verify_command
+        } else {
+            Vec::new()
+        };
         let loop_options = LoopOptions {
             session_id: session_id.clone(),
             goal,
             privacy: options.privacy,
             approval_policy: options.approval_policy,
-            authorized: PermissionSet::ALL,
+            authorized: mode.authorized(),
             budget: options.budget,
             model: req.model.or_else(|| options.model.clone()),
-            verify_command: req.verify_command,
+            verify_command,
+            mode_directive: Some(mode.directive().to_owned()),
             resume: req.resume,
         };
+        let _ = self.engine.store.append_audit(
+            "assistant_mode",
+            Some(&session_id),
+            Some("workbench"),
+            &json!({
+                "mode": mode.as_str(),
+                "label": mode.label(),
+                "hint": mode.hint(),
+                "authorized": mode.authorized(),
+            }),
+        );
         let kernel = Arc::clone(&self.engine);
         let store = Arc::clone(&self.engine.store);
         let cancel_thread = Arc::clone(&cancel);

@@ -9,7 +9,7 @@ pub mod web;
 pub mod workbench;
 
 pub use engine::{Engine, EngineOptions, GateChoice};
-pub use workbench::{StartRequest, Workbench};
+pub use workbench::{AssistantMode, StartRequest, Workbench};
 
 /// 包版本（`--version` 与诊断输出共用）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
