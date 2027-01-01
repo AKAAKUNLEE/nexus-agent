@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{MockResponse, MockServer, TempWorkspace, audit_entries, chat_body, local_config};
 use nexus_protocol::{ApprovalPolicy, Constraints, ResultStatus};
-use nexus_runtime::{AdaptiveOptions, CODING_PHASES, PolicyGate, RoleTable, Runtime, RuntimeConfig};
+use nexus_runtime::{AdaptiveOptions, PolicyGate, RoleTable, Runtime, RuntimeConfig};
 use nexus_store::{
     AgentCaseInput, CASE_OUTCOME_FAILURE, CASE_OUTCOME_SUCCESS, CASE_SCOPE_GLOBAL, Store,
 };
@@ -36,18 +36,13 @@ fn make_runtime(store: Arc<Store>, server_url: &str, ws: &TempWorkspace) -> Runt
     )
 }
 
-/// 研发类目标进入「需求→设计→编码→测试→验收」五阶段闭环，且候选与审计落账。
+/// 研发类目标进入目标驱动的编码智能体迭代循环（不构建 DAG），且循环审计落账。
 #[test]
-fn m12_coding_goal_selects_five_phase_loop_and_audit() {
+fn m12_coding_goal_selects_agent_loop_and_audit() {
     let store = Arc::new(Store::open_in_memory().expect("open"));
     let ws = TempWorkspace::new("m12-01");
-    let server = MockServer::start(|req| {
-        let content = if req.body.contains("核对需求、代码改动与测试证据") {
-            "REVIEW:PASS 已核对测试证据"
-        } else {
-            "已完成阶段交付"
-        };
-        MockResponse::json(200, chat_body(content, 10, 8))
+    let server = MockServer::start(|_req| {
+        MockResponse::json(200, chat_body("REVIEW:PASS 已核对测试证据", 10, 8))
     });
     let rt = make_runtime(store.clone(), &server.url, &ws);
     let outcome = rt
@@ -63,31 +58,19 @@ fn m12_coding_goal_selects_five_phase_loop_and_audit() {
         )
         .expect("adaptive run");
     assert_eq!(outcome.status, ResultStatus::Done);
-    assert_eq!(outcome.runs[0].report.total, 5, "audits={:?}", audit_entries(&store, &outcome.code).iter().filter(|e| e.kind == "adaptive.plan_select").map(|e| e.payload.clone()).collect::<Vec<_>>());
-
-    let card = store.get_task(&outcome.code).expect("task card");
-    let ids: Vec<&str> = card.dag.iter().map(|st| st.id.as_str()).collect();
-    assert_eq!(ids, CODING_PHASES);
+    assert_eq!(outcome.runs[0].report.total, 1, "编码循环单轮交付");
 
     let audits = audit_entries(&store, &outcome.code);
-    let select = audits
-        .iter()
-        .find(|e| e.kind == "adaptive.plan_select")
-        .expect("plan_select audit");
-    assert_eq!(select.payload["strategy"], "coding");
-    assert!(select.payload["candidates"].as_array().unwrap().len() >= 2);
+    // 编码目标不再构建/派发 DAG：无计划选择审计、无任务卡入库。
+    assert!(!audits.iter().any(|e| e.kind == "adaptive.plan_select"));
+    assert!(store.get_task(&outcome.code).is_err());
     let loop_audit = audits
         .iter()
-        .find(|e| e.kind == "adaptive.coding_loop")
-        .expect("coding_loop audit");
-    assert_eq!(loop_audit.payload["verification"], true);
-    assert_eq!(loop_audit.payload["phases"].as_array().unwrap().len(), 5);
-
-    let candidates = store
-        .list_plan_candidates(Some(&outcome.code), None, 20)
-        .expect("candidates");
-    assert!(candidates.iter().any(|c| c.selected && c.strategy == "coding"));
-    assert_eq!(outcome.candidates.len(), 1);
+        .find(|e| e.kind == "adaptive.agent_loop")
+        .expect("agent_loop audit");
+    assert_eq!(loop_audit.payload["rounds"], 1);
+    assert_eq!(loop_audit.payload["status"], "done");
+    assert_eq!(loop_audit.payload["verification"]["ran"], false);
     assert!(outcome.critique_gaps.is_empty());
 }
 
@@ -208,7 +191,7 @@ fn m12_coding_verification_failure_self_repairs() {
     let review_calls = Arc::new(AtomicUsize::new(0));
     let rc = review_calls.clone();
     let server = MockServer::start(move |req| {
-        if req.body.contains("核对需求、代码改动与测试证据") {
+        if req.body.contains("验证要求") {
             let content = if rc.fetch_add(1, Ordering::SeqCst) == 0 {
                 "REVIEW:PASS 但测试失败，证据不足"
             } else {
@@ -236,6 +219,6 @@ fn m12_coding_verification_failure_self_repairs() {
     assert_eq!(outcome.rounds, 2);
     assert!(outcome.critique_gaps.iter().any(|g| g.contains("测试失败")), "gaps={:?} replans={:?}", outcome.critique_gaps, outcome.replans);
     let audits = audit_entries(&store, &outcome.base_code);
-    assert!(audits.iter().any(|e| e.kind == "adaptive.coding_loop"));
+    assert!(audits.iter().any(|e| e.kind == "adaptive.agent_loop"));
     assert_eq!(outcome.replans[0].trigger, "critique");
 }

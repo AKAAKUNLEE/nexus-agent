@@ -102,6 +102,17 @@ impl Default for AdaptiveOptions {
     }
 }
 
+/// 将接口面传入的布尔旗标解析为 `Some(bool)`；无法识别时返回 `None`
+/// （调用方以 `Option` 区分「未传（用默认）」与「显式传入」）。
+/// 兼容 `true/false`、`1/0`、`on/off`、`yes/no`（大小写不敏感）。
+pub fn parse_bool_flag(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::to_lowercase) {
+        Some(v) if v == "true" || v == "1" || v == "on" || v == "yes" => Some(true),
+        Some(v) if v == "false" || v == "0" || v == "off" || v == "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// 自修复触发诊断。
 #[derive(Debug, Clone, Default)]
 pub struct RepairDiagnosis {

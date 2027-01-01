@@ -35,7 +35,7 @@ use crate::mcp::{audit_json, subtask_json};
 const DEFAULT_AUDIT_LIMIT: i64 = 200;
 const MAX_AUDIT_LIMIT: i64 = 1000;
 /// 无值开关（其余 `--key` 一律带值）。
-const BOOL_FLAGS: [&str; 1] = ["yes"];
+const BOOL_FLAGS: [&str; 3] = ["yes", "no-coding-loop", "no-repo-context"];
 
 /// 子命令分发；返回进程退出码。
 pub fn dispatch(args: &[String]) -> i32 {
@@ -564,6 +564,13 @@ fn cmd_adaptive(parsed: &Parsed) -> i32 {
             .and_then(|v| v.parse().ok())
             .unwrap_or(1),
         allow_llm_plan: !parsed.has("offline-plan"),
+        // 编码智能体能力面：编码类目标走目标驱动迭代循环（对标 WorkBuddy Code /
+        // Trae），非编码目标维持动态规划 + DAG 调度；两者默认均开启，可用
+        // --no-coding-loop / --no-repo-context 显式关闭。
+        coding_loop: nexus_runtime::planner::parse_bool_flag(parsed.value("coding-loop"))
+            .unwrap_or_else(|| !parsed.has("no-coding-loop")),
+        repo_context: nexus_runtime::planner::parse_bool_flag(parsed.value("repo-context"))
+            .unwrap_or_else(|| !parsed.has("no-repo-context")),
         ..Default::default()
     };
     match engine.runtime().run_adaptive(
@@ -1032,7 +1039,9 @@ pub fn usage() {
     eprintln!(
         "usage: nexus-server <command> [options]\n\ncommands:\n  \
          mcp (--mcp)                  start stdio MCP server (JSON-RPC 2.0)\n  \
-         run --card FILE              execute a TASK-CARD/v1; RESULT-BLOCK JSON → stdout\n  \
+         run --card FILE              legacy DAG entry: execute a TASK-CARD/v1\n  \
+         (compat alias; prefer `adaptive` for coding goals);\n  \
+         RESULT-BLOCK JSON → stdout\n  \
          [--workspace DIR] [--db PATH] [--config PATH] [--yes]\n  \
          status CODE [--db PATH]      print task status and subtasks as JSON\n  \
          audit CODE [--db PATH] [--kind K] [--limit N]\n  \
@@ -1042,8 +1051,11 @@ pub fn usage() {
          export TASK-BUNDLE/v1 (card + status + subtasks + audit)\n  \
          bundle import FILE [--db PATH]  import bundle into a store\n  \
          bundle verify FILE              validate bundle and print fingerprint\n  \
-         adaptive --goal TEXT            natural-language DAG planning + bounded self-repair\n  \
+         adaptive --goal TEXT            coding agent: coding goals run a goal-driven\n  \
+         iterate loop (sensing→edit/verify→self-repair, aligned with\n  \
+         WorkBuddy Code / Trae); non-coding goals run dynamic DAG planning\n  \
          [--max-replans N] [--max-review-rounds N] [--self-consistency N] [--offline-plan]\n  \
+         [--coding-loop T|F] [--no-coding-loop] [--repo-context T|F] [--no-repo-context]\n  \
          memory search|list|save|delete  manage cross-task memory ledger\n  \
          skills [--enabled-only] / skill enable|disable|delete NAME\n  \
          replans CODE                    print adaptive replan ledger as JSON\n  \

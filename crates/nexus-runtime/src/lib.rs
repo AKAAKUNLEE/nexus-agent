@@ -5,6 +5,7 @@
 //! （模型 ⇄ 工具），强制预算，审批门禁全程留痕。
 //! 验收锚点：计划审批的拒绝与批准续跑双路径均留痕（append-only 审计账本）。
 
+pub mod agent_loop;
 pub mod approval;
 pub mod budget;
 pub mod clarify;
@@ -26,6 +27,9 @@ pub use planner::{
     record_success_learning, review_rejected,
 };
 
+pub use agent_loop::{
+    CodingAgentLoop, LoopContext, LoopOutcome, LoopRound, VerificationEvidence, load_project_rules,
+};
 pub use approval::{
     AUDIT_APPROVAL_DECISION, AUDIT_APPROVAL_REQUESTED, ApprovalDecision, ApprovalDecisionSink,
     ApprovalGate, ApprovalKind, ApprovalRequest, ApprovalResponder, ChannelGate, PolicyGate,

@@ -241,14 +241,14 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 ### 自适应智能层与记忆/技能账本（M8，schema v9）
 
 - **Schema v9**：新增 `agent_memories`（`id`、`scope`、`tenant_id`、`task_code`、`kind`、`title`、`content`、`tags_json`、`score`、`hits`、`created_ms`、`updated_ms`）、`agent_experiences`（成败轨迹诊断与教训）、`agent_skills`（`trigger_tags_json`、`steps_json`、`required_perms`、`risk`、`approval_required`、`success_count`、`enabled`）与 `agent_replans`（轮次、触发原因与生成计划）。
-- **动态规划与有界自修复**：`Runtime::run_adaptive` 从自然语言目标生成 `TASK-CARD/v1`——先在当前隐私链内请求模型输出 DAG JSON（校验失败或离线自动退回确定性启发式分解）；子任务失败时提取错误诊断、评审明确 `REVIEW:REJECT` 时提取返工要求，带诊断重规划（默认最多 2 轮失败重规划 + 2 轮评审返工）。每轮仍完整走协议校验、计划审批、角色权限位与工具审批门禁。
+- **目标受理与双路径分流（M14 重构）**：`Runtime::run_adaptive` 按目标性质分流——编码类目标（`options.coding_loop && is_coding_goal`）直接进入编码智能体迭代循环 `CodingAgentLoop`（感知→决策→多文件编辑/受控命令执行→构建测试验证→自修→证据复核），不再入库任务卡；非编码目标维持动态规划：先在当前隐私链内请求模型输出 DAG JSON（校验失败或离线自动退回确定性启发式分解），子任务失败时提取错误诊断、评审明确 `REVIEW:REJECT` 时提取返工要求，带诊断重规划（默认最多 2 轮失败重规划 + 2 轮评审返工）。编码循环内模型故障记为一轮失败继续迭代、最终以 `Failed` 收口；验证证据以退出码定通过基准，仅在「验证命令已执行且未通过」或评审拒绝时阻塞交付。每轮仍完整走协议校验、计划审批、角色权限位与工具审批门禁。`TASK-CARD/v1` 与 `run --card`、MCP `task_run` 降级为显式任务卡兼容入口。
 - **记忆与经验复用**：本地关键词/标签打分检索（ASCII 词 + 中文 2-gram，标签权 4 / 标题权 2 / 正文权 1，乘以记忆权重并累计 `hits`），注入 system 上下文；多租户服务强制 `tenant` 作用域，绝不因记忆复用出网或跨租户泄漏。
 - **推理与工具纠错**：`Router::chat_consistent` 在终答轮采样多个候选并按多数票 + 完整性择优，usage/cost 汇总计入预算；工具调用失败（权限不足/参数错误等）时把错误码与原因回喂模型自纠错，轮数上限兜底。
 - **技能沉淀审批门禁**：从成功轨迹的工具调用链提炼候选技能，一律 `enabled=false`、`approval_required=true`，须经显式审批启用；启用后仍受角色权限位与工具级审批约束。
 
 | 端点 | 方法 | 说明 |
 |---|---|---|
-| `/api/adaptive` | POST | 自然语言目标自适应执行（`goal`、`privacy`、`approval_policy`、`max_replans`、`max_review_rounds`、`self_consistency`；202 返回 `code`） |
+| `/api/adaptive` | POST | 自然语言目标自适应执行（`goal`、`privacy`、`approval_policy`、`max_replans`、`max_review_rounds`、`self_consistency`、`coding_loop`、`repo_context`；202 返回 `code`）。编码类目标走编码智能体迭代循环，`coding_loop`/`repo_context` 默认开启、可显式关闭 |
 | `/api/memories` | GET / POST | 关键词检索（`q`、`limit`）或写入记忆（`title`、`content`、`tags`、`kind`、`scope`、`score`；多租户强制 `tenant` 作用域） |
 | `/api/skills` | GET | 列出沉淀技能（`enabled_only=true` 只看已启用） |
 | `/api/skills/enable` | POST | 显式审批启用/停用技能（`{"name", "enabled"}`，member 403） |
@@ -298,7 +298,7 @@ CLI：`nexus-server cases [--outcome S] [--tenant T] [--limit N]`；MCP：`case_
 ### Coding Agent 闭环与多候选计划博弈（M12，schema v13）
 
 - **Schema v13**：新增 `agent_plan_candidates`（`id`、`task_code`、`round`、`strategy`、`dag_json`、`score`、`reasons_json`、`selected`、`tenant_id`、`created_ms`），按任务/轮次/租户索引，幂等 upsert。
-- **研发闭环**：对编码、修复、重构、测试、构建、部署类目标默认生成五阶段 DAG（`requirements`→`design`→`implement`→`verify`→`review`），写 `adaptive.coding_loop` 审计记录阶段与独立验证阶段；可控底座不变（协议校验、计划审批、角色权限位、工具门禁、隐私链、租户隔离）。
+- **研发闭环（M14 重构）**：对编码、修复、重构、测试、构建、部署类目标，M14 起由 `CodingAgentLoop` 目标驱动迭代循环取代原五阶段 DAG（`requirements`→`design`→`implement`→`verify`→`review`），单条有界循环内完成感知→多文件编辑→构建测试验证→自修→证据复核，写 `adaptive.agent_loop` 审计（轮次、状态、变更文件、验证证据）；原五阶段结构与多候选择优（`agent_plan_candidates`）保留为规划侧能力，可控底座不变（协议校验、计划审批、角色权限位、工具门禁、隐私链、租户隔离）。
 - **多候选择优**：`DynamicPlanner::select_plan` 生成 `coding`/`template`/`llm`/`baseline`/`lean`（修复时 `repair`）候选 DAG，结合目标性质、成功/失败案例结构匹配、已审批模板权重与复杂度确定性打分；落 `agent_plan_candidates` 并写 `adaptive.plan_select` 审计。
 - **假设-证据自批评**：终答前扫描交付文本中的未决标记（未验证、证据不足、测试失败、构建失败、`tests failed`、`build failed`、`review:reject` 等），写 `adaptive.critique` 审计；有缺口且仍有轮次预算时触发有界 `critique` 修复 DAG（复核假设→修正交付→复审）。
 

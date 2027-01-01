@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nexus_core::{CancelRegistry, RunReport, Scheduler, SchedulerConfig};
 use nexus_model::Router;
 use nexus_protocol::{
-    ApprovalPolicy, Budget, Constraints, PROTOCOL_VERSION, ResultBlock, ResultStatus, TaskCard,
-    Usage,
+    ApprovalPolicy, Budget, Constraints, PROTOCOL_VERSION, ResultBlock, ResultStatus, Role,
+    SubTask, TaskCard, Usage,
 };
 use nexus_store::{
     AgentCase, AgentExperienceInput, AgentFeedback, AgentMemory, AgentPlanTemplate,
@@ -27,6 +27,7 @@ use nexus_store::{
 use nexus_tools::ToolHost;
 use serde_json::{Value, json};
 
+use crate::agent_loop::{CodingAgentLoop, LoopContext, load_project_rules};
 use crate::approval::{
     ApprovalDecision, ApprovalGate, ApprovalKind, ApprovalRequest, decide_with_audit,
     new_approval_code, policy_auto_approve, requires_approval,
@@ -264,54 +265,46 @@ impl Runtime {
                 format!("{base_code}-r{round}")
             };
             let hints = planner.hints(goal, options);
-            let choice = planner.select_plan(
-                goal,
-                &code,
-                round as i64,
-                constraints.clone(),
-                approval_policy,
-                diagnosis.as_ref(),
-                &hints,
-                options.allow_llm_plan && round == 1,
-                options,
-            );
-            let mut card = choice.card;
-            if let Ok(saved) = self.store.save_plan_candidates(&choice.candidates) {
-                candidates.extend(saved.into_iter().filter(|c| c.selected));
-            }
-            let _ = self.store.append_audit(
-                "adaptive.plan_select",
-                Some(&code),
-                None,
-                Some("planner"),
-                &json!({
-                    "round": round,
-                    "strategy": choice.strategy,
-                    "candidates": choice.candidates.iter().map(|c| json!({
-                        "strategy": c.strategy, "score": c.score,
-                        "selected": c.selected, "reasons": c.reasons,
-                        "steps": c.dag.as_array().map(|a| a.len()).unwrap_or(0),
-                    })).collect::<Vec<_>>(),
-                }),
-            );
-            card.constraints = constraints.clone();
-            card.approval_policy = approval_policy;
-            if options.coding_loop && crate::coding::is_coding_goal(goal) {
+            // M14：编码类目标不再构建/派发 DAG，直接进入目标驱动的迭代循环；
+            // 非编码目标维持原动态规划 → DAG 调度路径。
+            let coding_mode = wants_coding;
+            let (strategy, card) = if coding_mode {
+                ("agent_loop".to_owned(), None)
+            } else {
+                let choice = planner.select_plan(
+                    goal,
+                    &code,
+                    round as i64,
+                    constraints.clone(),
+                    approval_policy,
+                    diagnosis.as_ref(),
+                    &hints,
+                    options.allow_llm_plan && round == 1,
+                    options,
+                );
+                let mut card = choice.card;
+                if let Ok(saved) = self.store.save_plan_candidates(&choice.candidates) {
+                    candidates.extend(saved.into_iter().filter(|c| c.selected));
+                }
                 let _ = self.store.append_audit(
-                    "adaptive.coding_loop",
+                    "adaptive.plan_select",
                     Some(&code),
                     None,
                     Some("planner"),
                     &json!({
                         "round": round,
                         "strategy": choice.strategy,
-                        "phases": card.dag.iter().map(|st| json!({
-                            "id": st.id, "role": st.role
+                        "candidates": choice.candidates.iter().map(|c| json!({
+                            "strategy": c.strategy, "score": c.score,
+                            "selected": c.selected, "reasons": c.reasons,
+                            "steps": c.dag.as_array().map(|a| a.len()).unwrap_or(0),
                         })).collect::<Vec<_>>(),
-                        "verification": crate::coding::has_verification_phase(&card.dag),
                     }),
                 );
-            }
+                card.constraints = constraints.clone();
+                card.approval_policy = approval_policy;
+                (choice.strategy, Some(card))
+            };
             let mut round_impact: Option<crate::impact::ImpactReport> = None;
             if wants_coding && !repo_files.is_empty() {
                 let target_files = select_changed_files(&repo_files, goal, 3);
@@ -387,12 +380,12 @@ impl Runtime {
                 &json!({
                     "goal": goal,
                     "round": round,
-                    "strategy": choice.strategy,
+                    "strategy": strategy,
                     "trigger": diagnosis.as_ref().map(|d| d.trigger.as_str()).unwrap_or("goal"),
                     "reason": diagnosis.as_ref().map(|d| d.reason.as_str()).unwrap_or(""),
-                    "dag": card.dag.iter().map(|st| json!({
+                    "dag": card.as_ref().map(|c| c.dag.iter().map(|st| json!({
                         "id": st.id, "role": st.role, "depends_on": st.depends_on
-                    })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>()).unwrap_or_default(),
                     "memories": hints.memories.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
                     "skills": hints.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                     "templates": hints.templates.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
@@ -401,11 +394,30 @@ impl Runtime {
                 }),
             );
 
-            let outcome = self.run_with(&card, &extra)?;
+            let outcome = if coding_mode {
+                // M14：编码目标走目标驱动的迭代循环（感知→决策→编辑/执行→验证→自修→证据复核），
+                // 不再构建/派发 DAG；计划审批改由 approve_goal 以编码智能体授权集风险评估。
+                self.run_agent_loop(
+                    &code, goal, &constraints, approval_policy, &extra,
+                    &repo_brief, &verification_brief,
+                )?
+            } else {
+                let card_ref = card.as_ref().expect("dag mode card");
+                self.run_with(card_ref, &extra)?
+            };
             let run_status = outcome.result.status;
             runs.push(outcome);
             let report = &runs.last().expect("just pushed").report;
-            let review_rejection = if run_status == ResultStatus::Done {
+            // 计划快照：DAG 路径存任务卡；编码循环路径存目标与策略（无 DAG 结构）。
+            let plan_snapshot: Value = card
+                .as_ref()
+                .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
+                .unwrap_or_else(|| json!({"goal": goal, "strategy": "agent_loop"}));
+            // 编码循环路径：合成单步卡仅用于案例/模板蒸馏（不入库、不参与调度）。
+            let loop_card = agent_loop_card(&code, goal, &constraints, approval_policy);
+            let distill_card: &TaskCard = card.as_ref().unwrap_or(&loop_card);
+            // 编码循环内部已自行完成 REVIEW 复核与自修，外层不再重复评审。
+            let review_rejection = if run_status == ResultStatus::Done && !coding_mode {
                 review_rejected(&self.store, &code)
             } else {
                 None
@@ -523,7 +535,7 @@ impl Runtime {
                     }),
                 );
                 if let Some(c) = distill_agent_case(
-                    &self.store, goal, &card, &clarifications, options, false,
+                    &self.store, goal, distill_card, &clarifications, options, false,
                     &format!("停滞早停：{}", last.lesson),
                 ) {
                     cases_distilled.push(c);
@@ -552,7 +564,13 @@ change_sets: change_sets.clone(),
             // 假设-证据自批评（M12）：交付文本出现未决标记或显式假设缺少证据覆盖时，
             // 触发一次有界复核；仍受总轮次上限与完整审批门禁约束。
             if options.evidence_critique && round_success {
-                let critique = critique_evidence(&self.store, &code, &clarifications);
+                // 编码循环路径无子任务账本，语料取本轮循环交付文本。
+                let critique = if coding_mode {
+                    let text = runs.last().map(|r| r.result.summary.clone()).unwrap_or_default();
+                    crate::critique::check_texts(&text, &clarifications)
+                } else {
+                    critique_evidence(&self.store, &code, &clarifications)
+                };
                 let _ = self.store.append_audit(
                     AUDIT_EVIDENCE_CRITIQUE,
                     Some(&code),
@@ -575,9 +593,8 @@ change_sets: change_sets.clone(),
                         reason: reason.clone(),
                         failed_subtasks: vec!["evidence".to_owned()],
                     });
-                    let plan = serde_json::to_value(&card).unwrap_or(Value::Null);
                     replans.push(self.store.save_agent_replan(
-                        &base_code, round as i64, "critique", &reason, &plan,
+                        &base_code, round as i64, "critique", &reason, &plan_snapshot,
                     )?);
                     continue;
                 }
@@ -591,13 +608,13 @@ change_sets: change_sets.clone(),
                         if let Some(tpl) = hints.templates.first() {
                             let _ = self.store.record_agent_plan_template_success(&tpl.id);
                         }
-                        if let Some(tpl) = distill_plan_template(&self.store, goal, &card, options) {
+                        if let Some(tpl) = distill_plan_template(&self.store, goal, distill_card, options) {
                             templates_distilled.push(tpl);
                         }
                         if let Some(c) = distill_agent_case(
                             &self.store,
                             goal,
-                            &card,
+                            distill_card,
                             &clarifications,
                             options,
                             true,
@@ -646,9 +663,8 @@ change_sets: change_sets.clone(),
                             reason: rejection.clone(),
                             failed_subtasks: vec!["review".to_owned()],
                         });
-                        let plan = serde_json::to_value(&card).unwrap_or(Value::Null);
                         replans.push(self.store.save_agent_replan(
-                            &base_code, round as i64, "review", &rejection, &plan,
+                            &base_code, round as i64, "review", &rejection, &plan_snapshot,
                         )?);
                     }
                     Some(rejection) => {
@@ -660,7 +676,7 @@ change_sets: change_sets.clone(),
                             &json!({"round": round, "reason": rejection}),
                         );
                         if let Some(c) = distill_agent_case(
-                            &self.store, goal, &card, &clarifications, options, false, &rejection,
+                            &self.store, goal, distill_card, &clarifications, options, false, &rejection,
                         ) {
                             cases_distilled.push(c);
                         }
@@ -687,10 +703,12 @@ change_sets: change_sets.clone(),
                 }
             } else {
                 let failed = failure_diagnosis(&self.store, &code);
-                let reason = if failed.is_empty() {
-                    format!("{} subtask(s) failed", runs.last().map(|r| r.report.failed).unwrap_or(0))
-                } else {
+                let reason = if !failed.is_empty() {
                     failed.join("; ")
+                } else if let Some(err) = runs.last().and_then(|r| r.result.error.as_deref()) {
+                    err.to_owned()
+                } else {
+                    format!("{} subtask(s) failed", runs.last().map(|r| r.report.failed).unwrap_or(0))
                 };
                 self.save_failure_experience(goal, &code, "failure", &reason);
                 diagnosis = Some(RepairDiagnosis {
@@ -699,15 +717,16 @@ change_sets: change_sets.clone(),
                     reason: reason.clone(),
                     failed_subtasks: failed,
                 });
-                let plan = serde_json::to_value(&card).unwrap_or(Value::Null);
                 replans.push(self.store.save_agent_replan(
-                    &base_code, round as i64, "failure", &reason, &plan,
+                    &base_code, round as i64, "failure", &reason, &plan_snapshot,
                 )?);
             }
         }
         let last_card = runs
             .last()
-            .and_then(|_| self.store.get_task(&base_code).ok());
+            .and_then(|_| self.store.get_task(&base_code).ok())
+            // 编码循环路径不入库任务卡（无 DAG 结构），回退为合成单步卡供案例蒸馏。
+            .or_else(|| Some(agent_loop_card(&base_code, goal, &constraints, approval_policy)));
         if let Some(card) = last_card
             && let Some(c) = distill_agent_case(
                 &self.store, goal, &card, &clarifications, options, false, "重规划预算耗尽",
@@ -840,6 +859,137 @@ change_sets: change_sets.clone(),
         })
     }
 
+    /// 目标审批（M14 编码循环路径，无 DAG）：计划风险 = 编码智能体授权集
+    /// （Executor：读/写/执行）的风险级别，走与 DAG 路径等价的审批双审计。
+    fn approve_goal(&self, code: &str, goal: &str, approval_policy: ApprovalPolicy) -> Result<ApprovalDecision> {
+        let policy = self.roles.get(Role::Executor);
+        let plan_risk = risk_of(policy.permissions);
+        let req = ApprovalRequest {
+            code: new_approval_code(),
+            kind: ApprovalKind::Plan,
+            task_code: code.to_owned(),
+            subtask_id: None,
+            risk: plan_risk,
+            tool: None,
+            detail: json!({
+                "goal": goal,
+                "approval_policy": serde_json::to_value(approval_policy).unwrap_or(Value::Null),
+                "mode": "agent_loop",
+                "permissions": serde_json::to_value(policy.permissions).unwrap_or(Value::Null),
+            }),
+        };
+        if !requires_approval(approval_policy, plan_risk) {
+            return Ok(policy_auto_approve(Some(self.store.as_ref()), &req));
+        }
+        Ok(decide_with_audit(
+            &*self.gate,
+            Some(self.store.as_ref()),
+            &req,
+        ))
+    }
+
+    /// 编码智能体迭代循环执行（M14）：目标 → 目标审批 → `CodingAgentLoop` →
+    /// 映射为 `RunOutcome`。循环内部完成感知→决策→编辑/执行→验证→自修→证据复核，
+    /// 映射结果供外层 M8–M13 智能层（反思/反馈/蒸馏/影响分析）复用。
+    #[allow(clippy::too_many_arguments)]
+    fn run_agent_loop(
+        &self,
+        code: &str,
+        goal: &str,
+        constraints: &Constraints,
+        approval_policy: ApprovalPolicy,
+        extra: &AdaptiveContext,
+        repo_brief: &str,
+        verification_brief: &str,
+    ) -> Result<RunOutcome> {
+        let approval = self.approve_goal(code, goal, approval_policy)?;
+        if !approval.approved {
+            // D7：拒绝是用户意志（审批双审计已由 decide_with_audit 写入）。
+            let _ = self.store.set_task_status(code, "cancelled");
+            return Err(RuntimeError::PlanRejected(
+                approval
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "rejected by approver".to_owned()),
+            ));
+        }
+        let ledger = Arc::new(BudgetLedger::new());
+        let agent = CodingAgentLoop::new(
+            self.router.clone(),
+            self.tools.clone(),
+            Some(self.store.clone()),
+            self.gate.clone(),
+            self.roles.clone(),
+            ledger.clone(),
+            self.config.clone(),
+        );
+        let ctx = LoopContext {
+            task_code: code.to_owned(),
+            goal: goal.to_owned(),
+            constraints: constraints.clone(),
+            privacy: constraints.privacy,
+            approval_policy,
+            memory_brief: extra.memory_brief.clone(),
+            repo_brief: repo_brief.to_owned(),
+            rules_brief: load_project_rules(&self.config.workspace_root),
+            verification_brief: verification_brief.to_owned(),
+            repair_diagnosis: extra.repair_diagnosis.clone(),
+            coding_goal: true,
+            options: extra.options.clone(),
+            cancel_flag: Some(self.cancel_flag(code)),
+        };
+        let outcome = agent.run(&ctx)?;
+        let _ = self.store.append_audit(
+            "adaptive.agent_loop",
+            Some(code),
+            None,
+            Some("runtime"),
+            &json!({
+                "rounds": outcome.rounds.len(),
+                "status": serde_json::to_value(outcome.status).unwrap_or(Value::Null),
+                "changed_files": outcome.changed_files.iter().cloned().collect::<Vec<_>>(),
+                "verification": {
+                    "ran": outcome.verification.ran,
+                    "passed": outcome.verification.passed,
+                    "commands": outcome.verification.commands,
+                },
+                "elapsed_ms": outcome.elapsed_ms,
+            }),
+        );
+        let total = outcome.rounds.len();
+        let done = outcome.rounds.iter().filter(|r| r.status == ResultStatus::Done).count();
+        let failed = outcome.rounds.iter().filter(|r| r.status == ResultStatus::Failed).count();
+        let cancelled = outcome.rounds.iter().filter(|r| r.status == ResultStatus::Cancelled).count();
+        let report = RunReport {
+            task_code: code.to_owned(),
+            status: match outcome.status {
+                ResultStatus::Done => "done".to_owned(),
+                ResultStatus::Cancelled => "cancelled".to_owned(),
+                ResultStatus::Failed => "failed".to_owned(),
+            },
+            total,
+            done,
+            failed,
+            cancelled,
+            attempts_total: total as u64,
+            elapsed_ms: outcome.elapsed_ms,
+        };
+        let result = ResultBlock {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            code: code.to_owned(),
+            status: outcome.status,
+            summary: outcome.summary,
+            artifacts: outcome.artifacts,
+            usage: outcome.usage,
+            error: outcome.error,
+        };
+        Ok(RunOutcome {
+            report,
+            result,
+            plan_approval: Some(approval),
+        })
+    }
+
     /// 计划审批（D3 策略映射 + 留痕）。计划风险 = 所有子任务角色风险的最高级。
     fn approve_plan(&self, card: &TaskCard) -> Result<ApprovalDecision> {
         let plan_risk = card
@@ -886,4 +1036,24 @@ fn plan_summary(card: &TaskCard, roles: &RoleTable) -> Value {
             },
         })).collect::<Vec<_>>(),
     })
+}
+
+/// 编码循环路径的合成单步卡：仅用于案例/模板蒸馏的结构化记录，
+/// 不入库、不参与调度（协议校验拒绝空 DAG，编码循环本就无 DAG 结构）。
+fn agent_loop_card(code: &str, goal: &str, constraints: &Constraints, approval_policy: ApprovalPolicy) -> TaskCard {
+    TaskCard {
+        protocol_version: PROTOCOL_VERSION.to_owned(),
+        code: code.to_owned(),
+        goal: goal.to_owned(),
+        dag: vec![SubTask {
+            id: "agent_loop".to_owned(),
+            role: Role::Executor,
+            depends_on: vec![],
+            input: goal.to_owned(),
+            budget: Budget::default(),
+        }],
+        constraints: constraints.clone(),
+        approval_policy,
+        context_refs: vec![],
+    }
 }

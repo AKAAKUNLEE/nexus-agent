@@ -152,7 +152,19 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 45 | 研发类目标选择五阶段闭环（`requirements/design/implement/verify/review`）；多策略候选按目标性质、案例结构与模板权重打分择优并落 `adaptive.plan_select`/`adaptive.coding_loop`；未决证据触发有界 `adaptive.critique` 修复 | 通过 | `coding.rs`、`critique.rs`、`planner.rs::select_plan`、`runtime.rs::run_adaptive`、`crates/nexus-runtime/tests/m12_coding_tournament.rs`（4 项） |
 | 46 | CLI/MCP/HTTP 三接口面、管理后台候选计划表、`doctor` 候选检查、schema v13 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m12_http_candidate_ledger_tenant_isolation`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
 
-运维提示：`nexus-server candidates [--code TASK]` 或 `GET /api/candidates` 查看每轮多策略候选 DAG、评分与选择理由；`adaptive.critique` 审计记录未决证据与自批评诊断，`adaptive.coding_loop` 记录研发闭环阶段与独立验证阶段。
+运维提示：`nexus-server candidates [--code TASK]` 或 `GET /api/candidates` 查看每轮多策略候选 DAG、评分与选择理由；`adaptive.critique` 审计记录未决证据与自批评诊断。注：本节的五阶段闭环与 `adaptive.coding_loop` 审计在 M14 重构中被编码智能体迭代循环取代（见文末 M14 章节），候选择优与 `adaptive.plan_select` 保留。
+
+## M14 去 DAG 重构：编码智能体迭代循环（v0.15.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 50 | 编码类目标经 `run_adaptive` 分流进入 `CodingAgentLoop` 目标驱动迭代循环（感知→决策→多文件编辑/受控命令执行→构建测试验证→自修→证据复核），不入库任务卡、不落 `adaptive.plan_select`，写 `adaptive.agent_loop` 审计（轮次、状态、变更文件、验证证据） | 通过 | `agent_loop.rs`、`runtime.rs::run_agent_loop`、`crates/nexus-runtime/tests/m12_coding_tournament.rs` |
+| 51 | 循环语义：模型故障记为循环内失败轮继续迭代并以 `Failed` 收口；验证证据以退出码定通过基准（首条定基准、后续须全部为零）；仅在「验证命令已执行且未通过」或评审拒绝时阻塞交付，未执行验证时以评审结论为准 | 通过 | `agent_loop.rs::VerificationEvidence::record`、`crates/nexus-runtime/tests/m10_self_tuning.rs`、`crates/nexus-runtime/tests/m12_coding_tournament.rs` |
+| 52 | 感知层注入：项目规则（`.nexus/rules.md`、`AGENTS.md`）、RepoMap 代码库摘要、记忆/经验、变更影响与定向验证计划、编码目标验证要求均注入循环提示词 | 通过 | `agent_loop.rs::load_project_rules`、`build_messages`、`runtime.rs` LoopContext 构建 |
+| 53 | 能力面对齐：CLI `adaptive` 新增 `--coding-loop/--no-coding-loop`、`--repo-context/--no-repo-context`；MCP `adaptive_run` 与 HTTP `POST /api/adaptive` 同步透传 `coding_loop`/`repo_context`（默认开启）；工具描述更新为编码智能体表述；旧 DAG 入口（`run --card`、MCP `task_run`）标注为兼容别名 | 通过 | `cli.rs::cmd_adaptive`、`mcp.rs::tool_adaptive_run`、`serve.rs::api_adaptive_run`、`planner.rs::parse_bool_flag` |
+| 54 | 非编码目标维持动态规划 + DAG 调度路径不变；安全底座（角色权限位、审批门禁、隐私链、路径沙箱、租户隔离、审计与用量账本）全量保留；版本升至 0.15.0，全量回归与 clippy 通过 | 通过 | `runtime.rs::run_adaptive`、`crates/nexus-server/tests/m8_http.rs`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
+
+运维提示：编码类目标直接 `nexus-server adaptive --goal "..."` 即可进入迭代循环；项目规则放在工作区 `.nexus/rules.md` 或 `AGENTS.md`，编码循环自动读取注入；`--no-coding-loop` 可强制退回 DAG 规划路径，`--no-repo-context` 关闭 RepoMap 注入。
 
 ## M13 代码库索引、变更影响分析与增量验证计划（v0.14.0）
 

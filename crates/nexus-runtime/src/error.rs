@@ -18,6 +18,9 @@ pub enum RuntimeError {
     /// 调度器错误。
     #[error("scheduler error: {0}")]
     Core(#[from] nexus_core::CoreError),
+    /// 模型调用错误（超时/HTTP 失败等）。
+    #[error("model error: {0}")]
+    Model(String),
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;

@@ -172,6 +172,16 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 请求体布尔字段读取：兼容 JSON 布尔与字符串旗标（true/false/1/0/on/off/yes/no），
+/// 无法识别时返回 `None`（调用方按默认处理）。
+fn body_bool(body: &Value, name: &str) -> Option<bool> {
+    match body.get(name) {
+        Some(v) if v.is_boolean() => v.as_bool(),
+        Some(v) => v.as_str().and_then(|s| nexus_runtime::planner::parse_bool_flag(Some(s))),
+        None => None,
+    }
+}
+
 /// 天数转毫秒 TTL；`days <= 0` 表示永不过期。
 fn token_ttl_ms(days: i64) -> Option<i64> {
     if days > 0 {
@@ -1407,6 +1417,10 @@ impl Server {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .min(5) as u8,
+            // 编码智能体能力面透传：编码类目标的目标驱动迭代循环与
+            // RepoMap 知识注入，默认开启，可显式关闭。
+            coding_loop: body_bool(&body, "coding_loop").unwrap_or(true),
+            repo_context: body_bool(&body, "repo_context").unwrap_or(true),
             ..Default::default()
         };
         if self.multi_tenant {

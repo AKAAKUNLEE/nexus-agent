@@ -618,7 +618,9 @@ impl Session {
         None
     }
 
-    /// 派发自适应执行 worker（自然语言目标 → 动态规划 + 有界自修复）。
+    /// 派发自适应执行 worker：编码类目标走目标驱动的编码智能体迭代循环
+    /// （感知→编辑/执行→验证→自修，对标 WorkBuddy Code / Trae），
+    /// 非编码目标维持动态规划 + DAG 调度，均含有界自修复。
     fn tool_adaptive_run(&self, id: Value, args: &Value) -> Option<Outgoing> {
         let Some(goal) = str_param(args, "goal").map(str::to_owned) else {
             return Some(Outgoing::Frame(error_response(
@@ -659,6 +661,10 @@ impl Session {
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
                 .min(5) as u8,
+            // 编码智能体能力面透传：编码类目标的目标驱动迭代循环与
+            // RepoMap 知识注入，默认开启，可显式关闭。
+            coding_loop: bool_arg(args, "coding_loop").unwrap_or(true),
+            repo_context: bool_arg(args, "repo_context").unwrap_or(true),
             ..Default::default()
         };
         let frame_tx = self.frame_tx.clone();
@@ -1162,6 +1168,16 @@ fn str_param<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     args.get(name).and_then(Value::as_str)
 }
 
+/// 布尔参数读取：兼容 JSON 布尔与字符串旗标（true/false/1/0/on/off/yes/no），
+/// 无法识别时返回 `None`（调用方按默认处理）。
+fn bool_arg(args: &Value, name: &str) -> Option<bool> {
+    match args.get(name) {
+        Some(v) if v.is_boolean() => v.as_bool(),
+        Some(v) => v.as_str().and_then(|s| nexus_runtime::planner::parse_bool_flag(Some(s))),
+        None => None,
+    }
+}
+
 /// `config_set` 值转换：仅支持标量（string/number/bool）。
 ///
 /// 数组/对象拒绝写入——`[byok.*]`/`[prices.*]` 是数组型表，标量接口覆盖不到，
@@ -1191,7 +1207,7 @@ pub fn mcp_tool_specs() -> Vec<Value> {
     vec![
         json!({
             "name": "task_run",
-            "description": "提交 TASK-CARD/v1 任务卡并执行至终态，返回 RESULT-BLOCK、调度报告与计划审批决定（阻塞至完成）",
+            "description": "兼容别名（旧 DAG 入口）：提交 TASK-CARD/v1 任务卡并执行至终态，返回 RESULT-BLOCK、调度报告与计划审批决定（阻塞至完成）。新接入请优先使用 adaptive_run（编码类目标自动走编码智能体迭代循环）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1244,7 +1260,7 @@ pub fn mcp_tool_specs() -> Vec<Value> {
         // --- M8 自适应智能层 ---
         json!({
             "name": "adaptive_run",
-            "description": "从自然语言目标动态规划 DAG 并有界自修复（失败诊断重规划、评审返工、记忆注入、待审批技能沉淀）",
+            "description": "编码智能体目标驱动迭代循环（编码类目标：感知→编辑/执行→验证→自修，对标 WorkBuddy Code / Trae）；非编码目标走动态规划 DAG，均含有界自修复（失败诊断重规划、评审返工、记忆注入、待审批技能沉淀）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1253,7 +1269,9 @@ pub fn mcp_tool_specs() -> Vec<Value> {
                     "approval_policy": { "type": "string", "enum": ["on_high_risk", "always", "never"] },
                     "max_replans": { "type": "integer", "description": "最大重规划轮次，默认 2" },
                     "max_review_rounds": { "type": "integer", "description": "最大评审返工轮次，默认 2" },
-                    "self_consistency": { "type": "integer", "description": "终答多候选择优数（1=关闭，最大 5）" }
+                    "self_consistency": { "type": "integer", "description": "终答多候选择优数（1=关闭，最大 5）" },
+                    "coding_loop": { "type": "boolean", "description": "编码类目标启用目标驱动迭代循环（默认 true）" },
+                    "repo_context": { "type": "boolean", "description": "编码类目标注入 RepoMap 代码库知识（默认 true）" }
                 },
                 "required": ["goal"]
             }

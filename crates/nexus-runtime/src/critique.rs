@@ -34,6 +34,11 @@ pub fn check(store: &Store, code: &str, clarifications: &[Clarification]) -> Cri
             }
         }
     }
+    check_texts(&corpus, clarifications)
+}
+
+/// 对给定文本语料检查未决标记（编码循环路径无子任务账本，语料取自循环交付文本）。
+pub fn check_texts(corpus: &str, clarifications: &[Clarification]) -> Critique {
     let lower = corpus.to_lowercase();
     let mut gaps = Vec::new();
 

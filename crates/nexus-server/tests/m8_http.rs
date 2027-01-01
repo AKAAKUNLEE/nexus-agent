@@ -170,7 +170,7 @@ fn m8_http_memory_isolation_skills_rbac_and_adaptive_acceptance() {
         "POST",
         "/api/adaptive",
         Some(&owner_a),
-        Some(&json!({"goal": "部署配置检查", "approval_policy": "never"}).to_string()),
+        Some(&json!({"goal": "整理会议纪要", "approval_policy": "never"}).to_string()),
     );
     assert_eq!(status, 202, "body={accepted}");
     assert_eq!(accepted["mode"], "adaptive");

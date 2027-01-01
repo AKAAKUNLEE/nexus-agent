@@ -147,6 +147,16 @@ pub struct Usage {
     pub elapsed_ms: u64,
 }
 
+impl Usage {
+    /// 累加另一条用量记录（饱和加法，不溢出）。
+    pub fn merge(&mut self, other: &Usage) {
+        self.tokens_in = self.tokens_in.saturating_add(other.tokens_in);
+        self.tokens_out = self.tokens_out.saturating_add(other.tokens_out);
+        self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
+    }
+}
+
 /// RESULT-BLOCK/v1：单个子任务的执行回报。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResultBlock {

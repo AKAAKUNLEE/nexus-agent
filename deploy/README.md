@@ -71,7 +71,7 @@ M11 起 `doctor` 额外检查 `agent_cases`（案例总数与失败教训数）�
 
 M12 起 `doctor` 额外检查 `agent_plan_candidates`（候选总数与选中 coding 闭环数），期望 schema v13。
 `GET /api/candidates` 与 `nexus-server candidates` 查询多策略候选 DAG、评分与选择理由；
-研发类目标默认走五阶段闭环并写 `adaptive.coding_loop`，未决证据写 `adaptive.critique` 并触发有界复核返工。
+研发类目标在 M14 重构后走编码智能体迭代循环并写 `adaptive.agent_loop`（多文件编辑、构建测试验证、自修、证据复核），未决证据写 `adaptive.critique` 并触发有界复核返工；候选 DAG 评分与选择理由仍落 `agent_plan_candidates` 与 `adaptive.plan_select`。
 
 M13 起 `doctor` 额外检查 `agent_repo_files` 与 `agent_change_sets`，期望 schema v14。
 `GET /api/repo-map` 与 `nexus-server codemap [--workspace DIR]` 查询本地只读 RepoMap 索引；
