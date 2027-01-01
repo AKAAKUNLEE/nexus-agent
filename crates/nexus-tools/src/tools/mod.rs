@@ -1,10 +1,9 @@
-//! 内置工具五件 + 注册入口 + 共享 IO 错误映射。
+//! 内置工具四件 + 注册入口 + 共享 IO 错误映射。
 
 pub mod fs_read;
 pub mod fs_write;
 pub mod http_fetch;
 pub mod shell_exec;
-pub mod submit_result;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,7 +19,6 @@ pub fn register_builtins(registry: &mut ToolRegistry, config: &HostConfig) -> Re
     registry.register(Arc::new(fs_write::FsWrite))?;
     registry.register(Arc::new(shell_exec::ShellExec::from_config(config)))?;
     registry.register(Arc::new(http_fetch::HttpFetch))?;
-    registry.register(Arc::new(submit_result::SubmitResult))?;
     Ok(())
 }
 

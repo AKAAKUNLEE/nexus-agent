@@ -1,10 +1,10 @@
-//! 工具参数有效性预判（M10-B）。
+//! 工具参数有效性预判（阶段一）。
 //!
 //! 在审批门禁与 `ToolHost::execute` 之前，依据工具已声明的 JSON Schema
 //! （`required` / `properties[].type` / `enum`）与少量通用语义做调用前校验：
 //! - 提前拦截明显无效的参数（缺必填、类型不符、空数组、路径越界、非法 URL），
 //!   避免无谓的审批噪声与沙箱失败；
-//! - 预判失败以 `ToolErrorInfo` 回喂模型（复用 M8-C 工具纠错链路），
+//! - 预判失败以可诊断错误回喂模型（工具纠错链路），
 //!   不绕过、不替代角色权限位与审批门禁；
 //! - 仅做参数有效性检查，不新增破坏性命令黑名单等安全策略。
 
@@ -172,11 +172,12 @@ mod tests {
         assert!(check(&http, &json!({"url": "https://example.com"})).ok);
         assert_eq!(check(&http, &json!({"url": "file:///etc/passwd"})).code, "invalid_url");
 
-        let submit = spec(
-            "submit_result",
-            &["status"],
-            json!({"status": {"type": "string", "enum": ["done", "failed"]}}),
+        let mode = spec(
+            "mode_tool",
+            &["mode"],
+            json!({"mode": {"type": "string", "enum": ["fast", "safe"]}}),
         );
-        assert_eq!(check(&submit, &json!({"status": "unknown"})).code, "invalid_enum");
+        assert!(check(&mode, &json!({"mode": "safe"})).ok);
+        assert_eq!(check(&mode, &json!({"mode": "unknown"})).code, "invalid_enum");
     }
 }

@@ -238,23 +238,6 @@ fn http_fetch_denied_without_network_permission() {
 }
 
 #[test]
-fn submit_result_allowed_with_empty_permission() {
-    // submit_result 权限集为空：任何授权（含空）都放行。
-    let ws = TempWorkspace::new("den-none");
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    let c = ctx(&ws, "DEN-OK", PermissionSet::EMPTY, store);
-    let call = ToolCall {
-        tool: "submit_result".into(),
-        args: json!({"status": "done"}),
-        call_id: None,
-    };
-    let out = host()
-        .execute(&call, &c)
-        .expect("empty-permission tool must pass");
-    assert_eq!(out["status"], "done");
-}
-
-#[test]
 fn fs_write_allowed_with_full_permission() {
     let ws = TempWorkspace::new("allow-write");
     let store = Arc::new(Store::open_in_memory().unwrap());

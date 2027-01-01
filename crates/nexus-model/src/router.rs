@@ -38,7 +38,7 @@ pub struct ChatResult {
     pub response: ChatResponse,
     pub tier: Tier,
     pub provider: String,
-    /// 归一化 usage（tokens + cost + elapsed），可直接并入 RESULT-BLOCK。
+    /// 归一化 usage（tokens + cost + elapsed），并入终端循环用量账本。
     pub usage: nexus_protocol::Usage,
     pub cost_micros: u64,
     pub latency_ms: u64,
@@ -118,6 +118,7 @@ impl Router {
 
     /// 执行一次模型调用：按 privacy（+ force_tier）构建链，逐层尝试直到成功。
     pub fn chat(&self, req: &ChatRequest, force_tier: Option<Tier>) -> Result<ChatResult> {
+        let session_id = req.session_id.as_deref();
         let chain = self.build_chain(req.privacy, force_tier);
         if chain.is_empty() {
             return Err(ModelError::NoProvider(describe_unavailable(
@@ -148,6 +149,7 @@ impl Router {
                     let cost_micros = self.price.cost_micros(&billed_model, tokens).unwrap_or(0);
 
                     self.audit_call(
+                        session_id,
                         tier,
                         provider,
                         &billed_model,
@@ -177,6 +179,7 @@ impl Router {
                 Err(err) => {
                     let latency_ms = start.elapsed().as_millis() as u64;
                     self.audit_call(
+                        session_id,
                         tier,
                         provider,
                         &model,
@@ -197,6 +200,7 @@ impl Router {
                     // 可降级：记录 fallback 审计（指向下一层）后继续。
                     if let Some(&(next_tier, next_provider)) = chain.get(idx + 1) {
                         self.audit_fallback(
+                            session_id,
                             tier,
                             provider.name(),
                             next_tier,
@@ -270,6 +274,7 @@ impl Router {
             chosen.latency_ms = chosen.latency_ms.saturating_add(r.latency_ms);
         }
         self.audit(
+            req.session_id.as_deref(),
             AUDIT_SELF_CONSISTENCY,
             json!({
                 "privacy": format!("{:?}", req.privacy),
@@ -320,16 +325,17 @@ impl Router {
         chain
     }
 
-    fn audit(&self, kind: &str, payload: Value) {
+    fn audit(&self, session_id: Option<&str>, kind: &str, payload: Value) {
         if let Some(store) = &self.store {
             // 审计尽力而为：写失败不阻断模型调用主流程。
-            let _ = store.append_audit(kind, None, None, Some("router"), &payload);
+            let _ = store.append_audit(kind, session_id, Some("router"), &payload);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn audit_call(
         &self,
+        session_id: Option<&str>,
         tier: Tier,
         provider: &dyn ChatProvider,
         model: &str,
@@ -355,11 +361,12 @@ impl Router {
             "price_known": price_known,
             "error": error.map(|e| e.message.clone()),
         });
-        self.audit(AUDIT_MODEL_CALL, payload);
+        self.audit(session_id, AUDIT_MODEL_CALL, payload);
     }
 
     fn audit_fallback(
         &self,
+        session_id: Option<&str>,
         from_tier: Tier,
         from_provider: &str,
         to_tier: Tier,
@@ -374,7 +381,7 @@ impl Router {
             "reason": format!("{:?}", err.kind),
             "error": err.message,
         });
-        self.audit(AUDIT_MODEL_FALLBACK, payload);
+        self.audit(session_id, AUDIT_MODEL_FALLBACK, payload);
     }
 }
 

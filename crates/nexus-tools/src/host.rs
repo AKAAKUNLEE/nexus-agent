@@ -43,7 +43,7 @@ pub struct ToolHost {
 }
 
 impl ToolHost {
-    /// 构造并注册全部内置工具（五件）。内置注册不会失败，失败即编程错误。
+    /// 构造并注册全部内置工具（四件）。内置注册不会失败，失败即编程错误。
     pub fn new(config: HostConfig) -> Self {
         let mut registry = ToolRegistry::new();
         register_builtins(&mut registry, &config).expect("builtin tool registration is infallible");
@@ -131,8 +131,7 @@ impl ToolHost {
         }
         let _ = store.append_audit(
             AUDIT_TOOL_CALL,
-            Some(&ctx.task_code),
-            ctx.subtask_id.as_deref(),
+            Some(&ctx.session_id),
             Some("tools"),
             &Value::Object(payload),
         );

@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""阶段一发行资产构建：终端内核 + 便携 zip + 自解压安装器 + SHA256SUMS。
+
+产物落在 `dist/v<version>/`，与 scripts/release_all.py::assets_for 的 4 资产口径一致：
+  NexusAgent-<ver>-Portable.zip
+  NexusAgent-<ver>-x64-setup.exe
+  nexus-server-<ver>-x86_64-pc-windows-msvc.exe
+  SHA256SUMS.txt
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+DEFAULT_MODEL_TOML = """\
+# NexusAgent 阶段一默认模型配置（本地 OpenAI 兼容端点，如 Ollama）
+[local]
+enabled = true
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:7b"
+"""
+LAUNCHER_CMD = """\
+@echo off
+setlocal
+set "NEXUS_HOME=%~dp0"
+if not exist "%NEXUS_HOME%Config\\model.toml" (
+  mkdir "%NEXUS_HOME%Config" >nul 2>&1
+)
+"%~dp0nexus-server.exe" %*
+endlocal
+"""
+README_TXT = """\
+NexusAgent — Claude Code 式终端自主循环内核（阶段一）
+
+用法：
+  NexusAgent.cmd                       进入交互式终端
+  nexus-server.exe run --goal "任务"    单次自主循环
+  nexus-server.exe doctor              检查模型配置与 provider
+
+首次使用请编辑 Config/model.toml 指向你的本地模型（或设置 NEXUS_CONFIG）。
+交互门禁对高风险工具默认询问 y/N，非交互 stdin 一律拒绝；
+自动化场景可显式传 --yes 或 --gate auto。
+数据与审计默认落在可执行文件同级 Data/nexus.db（NEXUS_DB 可覆盖）。
+"""
+
+
+def version() -> str:
+    text = (REPO / "crates" / "nexus-server" / "Cargo.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+    if not m:
+        raise RuntimeError("cannot read nexus-server version")
+    return m.group(1)
+
+
+def target_dir(name: str) -> str:
+    env = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env:
+        return env
+    for candidate in ["I:/cargo-target/" + name, "D:/cargo-target/" + name]:
+        drive = Path(candidate[:2])
+        if drive.exists():
+            return candidate
+    return str(REPO / "target" / name)
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cargo(args: list[str], target: str) -> None:
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = target
+    cmd = ["cargo", *args]
+    print("+", " ".join(cmd), f"(CARGO_TARGET_DIR={target})", flush=True)
+    subprocess.run(cmd, cwd=REPO, env=env, check=True)
+
+
+def main() -> int:
+    ver = version()
+    kernel_target = target_dir("nexus-agent")
+    setup_target = target_dir("nexus-setup")
+    stage = REPO / "dist" / f"v{ver}"
+    portable = stage / "NexusAgent-Portable"
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+
+    cargo(["build", "--release", "-p", "nexus-server"], kernel_target)
+    kernel_exe = Path(kernel_target) / "release" / "nexus-server.exe"
+    if not kernel_exe.is_file():
+        raise FileNotFoundError(kernel_exe)
+
+    (portable / "Config").mkdir(parents=True)
+    shutil.copy2(kernel_exe, portable / "nexus-server.exe")
+    (portable / "NexusAgent.cmd").write_text(LAUNCHER_CMD, encoding="utf-8", newline="\r\n")
+    (portable / "Config" / "model.toml").write_text(DEFAULT_MODEL_TOML, encoding="utf-8")
+    (portable / "README.txt").write_text(README_TXT, encoding="utf-8")
+
+    portable_zip = stage / f"NexusAgent-{ver}-Portable.zip"
+    with zipfile.ZipFile(portable_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for path in sorted(portable.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(stage).as_posix())
+
+    # 注入便携载荷并重编译自解压安装器；载荷不入 git。
+    assets_dir = REPO / "crates" / "nexus-setup" / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    (assets_dir / ".gitignore").write_text("payload.zip\n", encoding="utf-8")
+    shutil.copy2(portable_zip, assets_dir / "payload.zip")
+    cargo(["build", "--release", "--manifest-path", "crates/nexus-setup/Cargo.toml"], setup_target)
+    setup_exe = Path(setup_target) / "release" / "nexus-setup.exe"
+    if not setup_exe.is_file():
+        raise FileNotFoundError(setup_exe)
+
+    shutil.copy2(setup_exe, stage / f"NexusAgent-{ver}-x64-setup.exe")
+    shutil.copy2(kernel_exe, stage / f"nexus-server-{ver}-x86_64-pc-windows-msvc.exe")
+
+    sums = stage / "SHA256SUMS.txt"
+    lines = [f"{sha256(p)}  {p.name}" for p in sorted(stage.iterdir()) if p.is_file() and p != sums]
+    sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    print("STAGE", stage)
+    for p in sorted(stage.iterdir()):
+        if p.is_file():
+            print(f"  {p.name} ({p.stat().st_size} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

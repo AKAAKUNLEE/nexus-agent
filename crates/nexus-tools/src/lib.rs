@@ -1,14 +1,10 @@
-//! NexusAgent 工具层（T5）：工具契约执行面、工作区沙箱、权限门禁、受控终端、
-//! 内置工具与（阶段③）插件宿主。对外经 [`ToolHost`] 统一执行并写审计账本。
-//!
-//! 安全边界（策划案 L148-150、L186）：路径越界、白名单外命令、未授权写/执行/
-//! 联网、插件越权全部拒绝并留痕（append-only 审计账本）。
+//! NexusAgent 工具层（阶段一）：工具契约执行面、工作区沙箱、权限门禁、受控终端与四件内置工具。
+//! 对外经 [`ToolHost`] 统一执行并写只追加审计账本。
 
 pub mod command;
 pub mod context;
 pub mod error;
 pub mod host;
-pub mod plugin;
 pub mod registry;
 pub mod sandbox;
 pub mod tools;
@@ -20,9 +16,6 @@ pub use command::{CommandOutput, CommandRunner};
 pub use context::ToolContext;
 pub use error::{ToolError, ToolErrorKind};
 pub use host::{AUDIT_TOOL_CALL, HostConfig, ToolHost};
-pub use plugin::{
-    DEFAULT_RPC_TIMEOUT, PluginHost, PluginManifest, PluginTool, PluginToolSpec, plugin_tools,
-};
 pub use registry::ToolRegistry;
 pub use sandbox::{canonical_root, resolve_within};
 

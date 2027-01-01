@@ -1,91 +1,36 @@
-//! NexusAgent SQLite 仓储层（T2）：迁移、任务/步骤账本、检查点、审计账本。
+//! NexusAgent SQLite 仓储层（阶段一：最小内核）。
 //!
-//! 设计要点：
-//! - `Store` 内部 `Mutex<Connection>`，`Send + Sync`，供 T3 调度器跨线程共享；
-//! - 单连接 + WAL 足够单机负载；锁中毒时恢复守卫继续使用（库本身仍可用）；
-//! - 任务卡/子任务直接复用 `nexus-protocol` 类型，serde_json 落库。
+//! 四张表：`kv`、`audit_log`（只追加）、`approvals`（待决审批）、
+//! `transcripts`（终端会话记录）。`Store` 内部 `Mutex<Connection>`，Send + Sync。
 
-mod admin_audit_repo;
-mod agent_candidate_repo;
-mod repo_context_repo;
-mod agent_case_repo;
-mod agent_cognition_repo;
-mod agent_feedback_repo;
-mod agent_memory_repo;
-mod alert_ops_repo;
-mod alert_repo;
-mod approval_repo;
-mod audit;
-mod backup_repo;
-mod billing_repo;
-mod bundle;
-mod checkpoint;
-mod error;
-mod gc_repo;
-mod migrate;
-mod subscription_repo;
-mod task_repo;
-mod tenant_repo;
+pub mod approval_repo;
+pub mod audit;
+pub mod error;
+pub mod migrate;
 
-pub use admin_audit_repo::AdminAuditEntry;
-pub use agent_candidate_repo::{PlanCandidate, PlanCandidateInput};
-pub use repo_context_repo::{ChangeSet, ChangeSetInput, RepoFile, RepoFileInput};
-pub use agent_case_repo::{
-    AgentCase, AgentCaseInput, CASE_OUTCOME_FAILURE, CASE_OUTCOME_SUCCESS, CASE_SCOPE_GLOBAL,
-    CASE_SCOPE_TENANT,
-};
-pub use agent_cognition_repo::{
-    AgentPlanTemplate, AgentPlanTemplateInput, AgentReflection, REFLECTION_VERDICT_FAILURE,
-    REFLECTION_VERDICT_PARTIAL, REFLECTION_VERDICT_SUCCESS, TEMPLATE_SCOPE_GLOBAL,
-    TEMPLATE_SCOPE_TENANT,
-};
-pub use agent_feedback_repo::{
-    FEEDBACK_DELTA_FAILURE, FEEDBACK_DELTA_SUCCESS, FEEDBACK_OUTCOME_FAILURE,
-    FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_CASE, FEEDBACK_TARGET_MEMORY, FEEDBACK_TARGET_SKILL,
-    FEEDBACK_TARGET_TEMPLATE, SCORE_MAX, SCORE_MIN, AgentFeedback, AgentFeedbackInput,
-    clamp_score, feedback_delta,
-};
-pub use agent_memory_repo::{
-    AgentExperience, AgentExperienceInput, AgentMemory, AgentMemoryInput, AgentReplan, AgentSkill,
-    AgentSkillInput, MEMORY_KIND_FACT, MEMORY_KIND_LESSON, MEMORY_KIND_PREFERENCE,
-    MEMORY_KIND_TOOL_HINT, MEMORY_SCOPE_GLOBAL, MEMORY_SCOPE_TASK, MEMORY_SCOPE_TENANT,
-    OUTCOME_FAILURE, OUTCOME_SUCCESS,
-};
-pub use alert_ops_repo::{
-    AlertDelivery, AlertDeliveryStats, AlertSilence, AlertSilenceInput,
-    DEFAULT_MAX_DELIVERY_ATTEMPTS,
-};
-pub use alert_repo::{
-    ALERT_EXPIRED_TOKENS, ALERT_HTTP_5XX, ALERT_METRICS, ALERT_PAST_DUE_SUBS,
-    ALERT_PENDING_APPROVALS, ALERT_RATE_LIMITED, ALERT_RECENT_BUFFER, AlertEvent, AlertRule,
-    AlertRuleInput, valid_alert_metric,
-};
-pub use backup_repo::BackupReport;
 pub use approval_repo::{
     APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, ApprovalInput, ApprovalRow,
 };
 pub use audit::AuditEntry;
-pub use billing_repo::{
-    PLAN_ENTERPRISE, PLAN_FREE, PLAN_PRO, PlanQuota, UsageEntry, UsageWindow, default_quota,
-    utc_day_month,
-};
 pub use error::{Result, StoreError};
-pub use gc_repo::{GcOptions, GcReport};
-pub use subscription_repo::{
-    DAY_MS, EVENT_ACTIVATED, EVENT_CANCELED, EVENT_PAST_DUE, EVENT_PLAN_CHANGED, EVENT_RENEWAL_DUE,
-    EVENT_RENEWED, EVENT_TRIAL_EXPIRED, EVENT_TRIAL_STARTED, MetricsSnapshot, SettlementReport,
-    SUB_ACTIVE, SUB_CANCELED, SUB_PAST_DUE, SUB_TRIAL, Subscription, BillingEvent,
-    default_price_micros, valid_status,
-};
-pub use task_repo::{Session, SubTaskRow, TaskSummary};
-pub use tenant_repo::{
-    ROLE_ADMIN, ROLE_MEMBER, ROLE_OWNER, AuthPrincipal, Tenant, TokenRow, User,
-};
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, params};
+use serde_json::Value;
+
+/// 一条终端会话消息记录。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptEntry {
+    pub seq: i64,
+    pub session_id: String,
+    pub role: String,
+    pub content: String,
+    pub tool_calls: Value,
+    pub tool_call_id: Option<String>,
+    pub ts_ms: i64,
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -98,16 +43,16 @@ impl Store {
         Self::init(conn)
     }
 
-    /// 内存库（测试便捷入口；journal_mode 对内存库为 no-op）。
+    /// 内存库（测试便捷入口）。
     pub fn open_in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        let mut conn = conn;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let mut conn = conn;
         migrate::run(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -115,8 +60,6 @@ impl Store {
     }
 
     pub(crate) fn with_conn<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        // 锁中毒意味着某线程曾在持锁期间 panic；SQLite 连接本身仍可用，
-        // 恢复守卫继续服务，避免单点 panic 拖垮整个存储层。
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut conn)
     }
@@ -129,7 +72,6 @@ impl Store {
         self.with_conn(|c| migrate::current_version(c))
     }
 
-    /// 通用键值状态（upsert）。
     pub fn put_kv(&self, key: &str, value: &str) -> Result<()> {
         let now = now_ms();
         self.with_conn(|c| {
@@ -151,6 +93,59 @@ impl Store {
                 None => Ok(None),
             }
         })
+    }
+
+    /// 追加一条终端会话消息。
+    pub fn append_transcript(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        tool_calls: &Value,
+        tool_call_id: Option<&str>,
+    ) -> Result<i64> {
+        let now = now_ms();
+        let calls = serde_json::to_string(tool_calls)?;
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO transcripts(session_id, role, content, tool_calls_json, tool_call_id, ts_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![session_id, role, content, calls, tool_call_id, now],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// 读取会话记录（seq 升序）；`limit <= 0` 表示不限制。
+    pub fn query_transcripts(&self, session_id: &str, limit: i64) -> Result<Vec<TranscriptEntry>> {
+        self.with_conn(|c| {
+            let mut stmt = c.prepare(
+                "SELECT seq, session_id, role, content, tool_calls_json, tool_call_id, ts_ms
+                 FROM transcripts WHERE session_id = ?1 ORDER BY seq ASC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![session_id, limit], |row| {
+                let calls_json: String = row.get(4)?;
+                Ok(TranscriptEntry {
+                    seq: row.get(0)?,
+                    session_id: row.get(1)?,
+                    role: row.get(2)?,
+                    content: row.get(3)?,
+                    tool_calls: serde_json::from_str(&calls_json).unwrap_or(Value::Null),
+                    tool_call_id: row.get(5)?,
+                    ts_ms: row.get(6)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// 清空一个会话的终端记录（`/clear`）。
+    pub fn clear_transcripts(&self, session_id: &str) -> Result<usize> {
+        self.with_conn(|c| Ok(c.execute("DELETE FROM transcripts WHERE session_id = ?1", params![session_id])?))
     }
 }
 

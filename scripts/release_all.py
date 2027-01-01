@@ -85,7 +85,7 @@ def default_body(tag: str, assets: list[Path]) -> str:
         ["git", "log", "--oneline", "--no-decorate", rev], cwd=REPO, text=True
     ).strip()
     lines = [
-        f"NexusAgent {tag} — 一套 Rust 内核交付四形态同源的多智能体协作平台。",
+        f"NexusAgent {tag} — Claude Code 式终端自主循环内核（三阶段重建·阶段一）。",
         "",
         "## 本版本变更",
         commits or "（无提交记录）",
@@ -96,10 +96,11 @@ def default_body(tag: str, assets: list[Path]) -> str:
     lines += [
         "",
         "## 安装与校验",
-        "便携版解压即用；安装版双击运行；独立内核 `nexus-server` 支持 CLI / MCP / 本地 Web / 云端四种形态。",
+        "便携版解压即用（NexusAgent.cmd）；安装版双击运行，默认安装到 %LOCALAPPDATA%\\NexusAgent；"
+        "独立内核 nexus-server 提供交互式终端与单次自主循环（run --goal ...）。",
         "下载后请用 `SHA256SUMS.txt` 校验文件完整性。",
         "",
-        "契约与验收见 [docs/protocol.md](docs/protocol.md)。",
+        "阶段交付范围、验收标准与依赖关系见 [README.md](README.md)。",
     ]
     return "\n".join(lines) + "\n"
 

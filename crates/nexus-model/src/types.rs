@@ -74,6 +74,8 @@ pub struct ChatRequest {
     pub privacy: Privacy,
     /// 显式指定模型；`None` 表示用 provider 默认模型。
     pub model: Option<String>,
+    /// 会话标识；Router 据此把模型调用审计关联到终端会话（不影响 provider wire）。
+    pub session_id: Option<String>,
     pub messages: Vec<ChatMessage>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<u32>,
@@ -89,6 +91,7 @@ impl ChatRequest {
         Self {
             privacy,
             model: None,
+            session_id: None,
             messages,
             temperature: None,
             max_tokens: None,

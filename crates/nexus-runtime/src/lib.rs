@@ -1,49 +1,30 @@
-//! NexusAgent Agent 运行时（T6）：角色路由、审批门禁、预算强制、上下文裁剪。
+//! NexusAgent 终端循环内核（阶段一：Claude Code 式自主循环）。
 //!
-//! 定位（策划案 L113/L137/L174）：runtime 是 CORE 与 M/T 的中枢——
-//! 接收调度器 [`SubTaskRequest`]（nexus-core 契约），驱动 agent 循环
-//! （模型 ⇄ 工具），强制预算，审批门禁全程留痕。
-//! 验收锚点：计划审批的拒绝与批准续跑双路径均留痕（append-only 审计账本）。
+//! 单智能体、单循环：感知（项目规则 + 工作区地图 + 会话历史）→ 决策
+//! （模型 function calling）→ 编辑/执行（工具门禁 + 审批 + 沙箱 + 审计）
+//! → 验证（构建/测试命令退出码）→ 自修（诊断回喂）→ 证据复核。
+//!
+//! 无任何 DAG / 任务卡 / 子任务 / 调度器概念。
 
-pub mod agent_loop;
 pub mod approval;
 pub mod budget;
-pub mod clarify;
-pub mod codemap;
-pub mod coding;
 pub mod config;
 pub mod context;
-pub mod critique;
 pub mod error;
-pub mod executor;
-pub mod impact;
-pub mod planner;
 pub mod preflight;
-pub mod roles;
-pub mod runtime;
+pub mod terminal_loop;
 
-pub use planner::{
-    AdaptiveOptions, DynamicPlanner, PlanHints, RepairDiagnosis, failure_diagnosis,
-    record_success_learning, review_rejected,
-};
-
-pub use agent_loop::{
-    CodingAgentLoop, LoopContext, LoopOutcome, LoopRound, VerificationEvidence, load_project_rules,
-};
 pub use approval::{
-    AUDIT_APPROVAL_DECISION, AUDIT_APPROVAL_REQUESTED, ApprovalDecision, ApprovalDecisionSink,
-    ApprovalGate, ApprovalKind, ApprovalRequest, ApprovalResponder, ChannelGate, PolicyGate,
-    ScriptedGate, decide_with_audit, new_approval_code, policy_auto_approve, requires_approval,
+    AUDIT_APPROVAL_DECISION, AUDIT_APPROVAL_REQUESTED, ApprovalDecision, ApprovalGate,
+    ApprovalKind, ApprovalRequest, PolicyGate, ScriptedGate, TtyGate, decide_with_audit,
+    new_approval_code, policy_auto_approve, requires_approval, risk_of, RiskLevel,
 };
 pub use budget::{AUDIT_BUDGET_EXCEEDED, BudgetCheck, BudgetLedger};
-pub use clarify::{Clarification, analyze as clarify_goal, assumptions_brief};
-pub use codemap::{context_summary, index_workspace, paths_in_text};
-pub use coding::{CODING_PHASES, coding_dag, has_verification_phase, is_coding_goal};
 pub use config::RuntimeConfig;
-pub use critique::{AUDIT_EVIDENCE_CRITIQUE, Critique, check as critique_evidence};
-pub use impact::{ImpactReport, analyze as analyze_impact, change_set_id, select_changed_files};
+pub use context::{compact_messages, fit_to_budget, load_project_rules, truncate_chars, workspace_map};
 pub use error::{Result, RuntimeError};
-pub use executor::{RuntimeExecutor, TaskContext};
-pub use roles::{RiskLevel, RolePolicy, RoleTable, risk_of};
 pub use preflight::{AUDIT_TOOL_PREFLIGHT, PreflightVerdict, check as preflight_check};
-pub use runtime::{AdaptiveContext, AdaptiveOutcome, RunOutcome, Runtime};
+pub use terminal_loop::{
+    LoopOptions, LoopOutcome, ModelClient, ModelReply, TerminalLoop, TurnEvent,
+    VerificationEvidence, usage_from_tokens,
+};

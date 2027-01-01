@@ -1,85 +1,51 @@
-//! 命令行壳（T7-C）：`run` / `status` / `audit` / `tools`。
+//! Claude Code 式终端壳（阶段一）。
 //!
-//! 输出约定：
-//! - `run`：RESULT-BLOCK JSON → stdout（机器可读），执行摘要与审批提示 → stderr；
-//! - 查询类（`status`/`audit`/`tools`）：JSON → stdout，便于脚本与 agent 消费；
-//!   查询只读仓储，**不需要模型配置**（缺 `Config/model.toml` 也能查账本）。
+//! 子命令：
+//!   nexus-server                      进入交互式终端（`/exit` `/clear` `/compact` `/help`）
+//!   nexus-server run --goal TEXT      单次自主循环（流式事件 + 证据复核）
+//!   nexus-server audit [--session ID] [--kind K] [--limit N]
+//!   nexus-server transcript --session ID [--limit N]
+//!   nexus-server clear --session ID
+//!   nexus-server approvals            待决审批
+//!   nexus-server tools                内置工具清单
+//!   nexus-server doctor               配置与 provider 诊断
 //!
-//! 退出码：`0` 成功；`1` 任务未完成（failed / cancelled / 计划被拒）或查询失败；
-//! `2` 用法错误、任务卡非法或引擎装配失败。
-//!
-//! 审批（D5）：默认交互——stderr 打印摘要、stdin 读一行决定，EOF/空行/无法解析
-//! 一律拒绝（fail-safe：宁可错停不可错放）；`--yes` 走策略自动放行（actor=policy）。
+//! 输出约定：`--json` 下事件以 NDJSON 逐条输出到 stdout，最后一行为最终
+//! `LoopOutcome` JSON；默认模式把模型文本与进度直接渲染到终端，审批提示走 stderr。
+//! 退出码：`0` Done；`1` Failed/Cancelled；`2` 用法或装配错误。
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::thread;
 
-use nexus_protocol::{
-    ApprovalPolicy, Constraints, Privacy, ResultStatus, TaskBundle, TaskCard, bundle_fingerprint,
-    validate, validate_bundle,
-};
-use nexus_runtime::{
-    AdaptiveOptions, ApprovalDecision, ApprovalGate, ApprovalResponder, ChannelGate, PolicyGate,
-    RunOutcome, RuntimeError,
-};
-use nexus_store::Store;
-use nexus_tools::{HostConfig, ToolHost};
+use nexus_protocol::{ApprovalPolicy, Budget, LoopEvent, Privacy, ResultStatus};
+use nexus_runtime::{LoopOptions, LoopOutcome};
 use serde_json::{Value, json};
 
-use crate::engine::EngineOptions;
-use crate::mcp::{audit_json, subtask_json};
+use crate::engine::{Engine, EngineOptions, GateChoice};
 
-/// 默认审计条数上限（与 MCP 壳一致）。
-const DEFAULT_AUDIT_LIMIT: i64 = 200;
-const MAX_AUDIT_LIMIT: i64 = 1000;
-/// 无值开关（其余 `--key` 一律带值）。
-const BOOL_FLAGS: [&str; 3] = ["yes", "no-coding-loop", "no-repo-context"];
+const VALUE_FLAGS: &[&str] = &[
+    "goal",
+    "workspace",
+    "db",
+    "config",
+    "privacy",
+    "approval",
+    "gate",
+    "verify",
+    "shell-allow",
+    "budget-tokens",
+    "budget-cost-micros",
+    "model",
+    "max-tool-rounds",
+    "session",
+    "limit",
+    "kind",
+    "verify-timeout",
+];
+const BOOL_FLAGS: &[&str] = &["yes", "json", "resume", "help", "version"];
+const DEFAULT_LIMIT: i64 = 200;
+const MAX_LIMIT: i64 = 2_000;
 
-/// 子命令分发；返回进程退出码。
-pub fn dispatch(args: &[String]) -> i32 {
-    let Some(command) = args.first().map(String::as_str) else {
-        usage();
-        return 2;
-    };
-    if matches!(command, "-h" | "--help" | "help") {
-        usage();
-        return 0;
-    }
-    let parsed = parse(&args[1..]);
-    match command {
-        "run" => cmd_run(&parsed),
-        "status" => cmd_status(&parsed),
-        "audit" => cmd_audit(&parsed),
-        "tools" => cmd_tools(),
-        "bundle" => cmd_bundle(&parsed),
-        "adaptive" => cmd_adaptive(&parsed),
-        "memory" => cmd_memory(&parsed),
-        "skills" => cmd_skills(&parsed),
-        "skill" => cmd_skill(&parsed),
-        "replans" => cmd_replans(&parsed),
-        "reflections" => cmd_reflections(&parsed),
-        "templates" => cmd_templates(&parsed),
-        "template" => cmd_template(&parsed),
-        "feedback" => cmd_feedback(&parsed),
-        "cases" => cmd_cases(&parsed),
-        "candidates" => cmd_candidates(&parsed),
-        "codemap" => cmd_codemap(&parsed),
-        "changes" => cmd_changes(&parsed),
-        other => {
-            eprintln!("unknown command: {other}");
-            usage();
-            2
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 参数解析（手写，零新增依赖）
-// ---------------------------------------------------------------------------
-
-/// 解析结果：位置参数 + `--key value` / `--flag` 选项。
 struct Parsed {
     positionals: Vec<String>,
     opts: Vec<(String, Option<String>)>,
@@ -87,209 +53,417 @@ struct Parsed {
 
 impl Parsed {
     fn has(&self, name: &str) -> bool {
-        self.opts.iter().any(|(key, _)| key == name)
+        self.opts.iter().any(|(k, _)| k == name)
     }
 
     fn value(&self, name: &str) -> Option<&str> {
         self.opts
             .iter()
-            .find(|(key, _)| key == name)
-            .and_then(|(_, value)| value.as_deref())
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| v.as_deref())
+    }
+
+    fn values(&self, name: &str) -> Vec<&str> {
+        self.opts
+            .iter()
+            .filter(|(k, _)| k == name)
+            .filter_map(|(_, v)| v.as_deref())
+            .collect()
+    }
+
+    fn limit(&self) -> Result<i64, String> {
+        match self.value("limit") {
+            Some(raw) => raw
+                .parse::<i64>()
+                .map(|v| v.clamp(1, MAX_LIMIT))
+                .map_err(|_| format!("invalid --limit: {raw}")),
+            None => Ok(DEFAULT_LIMIT),
+        }
     }
 }
 
-fn parse(args: &[String]) -> Parsed {
+fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut positionals = Vec::new();
     let mut opts = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
         if let Some(name) = arg.strip_prefix("--") {
-            let next = args.get(index + 1);
-            let takes_value =
-                !BOOL_FLAGS.contains(&name) && next.is_some_and(|v| !v.starts_with("--"));
-            opts.push((
-                name.to_owned(),
-                if takes_value { next.cloned() } else { None },
-            ));
-            if takes_value {
-                index += 1;
+            if BOOL_FLAGS.contains(&name) {
+                opts.push((name.to_owned(), None));
+            } else if VALUE_FLAGS.contains(&name) {
+                let value = args
+                    .get(i + 1)
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or_else(|| format!("--{name} requires a value"))?;
+                opts.push((name.to_owned(), Some(value.clone())));
+                i += 1;
+            } else {
+                return Err(format!("unknown option: --{name}"));
             }
         } else {
-            positionals.push(arg.clone());
+            positionals.push(arg.to_owned());
         }
-        index += 1;
+        i += 1;
     }
-    Parsed { positionals, opts }
+    Ok(Parsed { positionals, opts })
 }
 
-// ---------------------------------------------------------------------------
-// run
-// ---------------------------------------------------------------------------
-
-fn cmd_run(parsed: &Parsed) -> i32 {
-    let Some(card_path) = parsed.value("card") else {
-        eprintln!("run requires --card FILE");
-        return 2;
-    };
-    let text = match std::fs::read_to_string(card_path) {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("read card {card_path}: {err}");
-            return 2;
+/// 子命令分发；返回进程退出码。
+pub fn dispatch(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("-h") | Some("--help") | Some("help") => {
+            usage();
+            0
         }
-    };
-    let card: TaskCard = match serde_json::from_str(&text) {
-        Ok(card) => card,
-        Err(err) => {
-            eprintln!("invalid task card {card_path}: {err}");
-            return 2;
+        Some("-V") | Some("--version") => {
+            println!("nexus-server {}", crate::VERSION);
+            0
         }
-    };
-    if let Err(err) = validate(&card) {
-        eprintln!("invalid task card {card_path}: {err}");
-        return 2;
+        Some("run") => cmd_run(&args[1..]),
+        Some("audit") => cmd_audit(&args[1..]),
+        Some("transcript") => cmd_transcript(&args[1..]),
+        Some("clear") => cmd_clear(&args[1..]),
+        Some("approvals") => cmd_approvals(&args[1..]),
+        Some("tools") => cmd_tools(),
+        Some("doctor") => cmd_doctor(&args[1..]),
+        Some("repl") | Some("chat") | None => cmd_repl(args),
+        Some(other) => {
+            eprintln!("unknown command: {other}");
+            usage();
+            2
+        }
     }
+}
 
+fn build_options(parsed: &Parsed) -> Result<EngineOptions, String> {
     let mut options = EngineOptions::portable_defaults();
-    if let Some(value) = parsed.value("workspace") {
-        options.workspace_root = PathBuf::from(value);
+    if let Some(v) = parsed.value("workspace") {
+        options.workspace_root = PathBuf::from(v);
     }
-    if let Some(value) = parsed.value("db") {
-        options.db_path = PathBuf::from(value);
+    if let Some(v) = parsed.value("db") {
+        options.db_path = PathBuf::from(v);
     }
-    if let Some(value) = parsed.value("config") {
-        options.config_path = Some(PathBuf::from(value));
+    if let Some(v) = parsed.value("config") {
+        options.config_path = PathBuf::from(v);
     }
-
-    // 门禁：`--yes` 策略放行；默认交互审批（响应端交 stdin 线程）。
-    let gate: Arc<dyn ApprovalGate> = if parsed.has("yes") {
-        Arc::new(PolicyGate::auto_approve())
-    } else {
-        let (gate, responder) = ChannelGate::pair(options.approval_timeout);
-        spawn_interactive_approval(responder);
-        gate
+    let allows = parsed.values("shell-allow");
+    if !allows.is_empty() {
+        options.shell_whitelist = allows
+            .into_iter()
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    options.approval_policy = match parsed.value("approval") {
+        Some("never") => ApprovalPolicy::Never,
+        Some("always") => ApprovalPolicy::Always,
+        Some("on-high-risk") | None => ApprovalPolicy::OnHighRisk,
+        Some(other) => return Err(format!("invalid --approval: {other}")),
     };
+    options.privacy = match parsed.value("privacy") {
+        Some("local") | None => Privacy::Local,
+        Some("byok") => Privacy::Byok,
+        Some("cloud") => Privacy::Cloud,
+        Some(other) => return Err(format!("invalid --privacy: {other}")),
+    };
+    options.model = parsed.value("model").map(str::to_owned);
+    options.gate = if parsed.has("yes") {
+        GateChoice::AutoApprove
+    } else if let Some(raw) = parsed.value("gate") {
+        GateChoice::parse(raw).ok_or_else(|| format!("invalid --gate: {raw}"))?
+    } else {
+        GateChoice::Tty
+    };
+    if let Some(raw) = parsed.value("max-tool-rounds") {
+        options.max_tool_rounds = raw
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --max-tool-rounds: {raw}"))?
+            .clamp(1, 100);
+    }
+    if let Some(raw) = parsed.value("verify-timeout") {
+        options.verify_timeout = std::time::Duration::from_secs(
+            raw.parse::<u64>()
+                .map_err(|_| format!("invalid --verify-timeout: {raw}"))?
+                .clamp(1, 7200),
+        );
+    }
+    Ok(options)
+}
 
-    let engine = match crate::engine::Engine::open(&options, gate, None) {
-        Ok(engine) => engine,
-        Err(err) => {
-            eprintln!("engine init failed: {err}");
+fn build_loop_options(parsed: &Parsed) -> Result<LoopOptions, String> {
+    let goal = parsed
+        .value("goal")
+        .or_else(|| parsed.positionals.first().map(String::as_str))
+        .ok_or_else(|| "run requires --goal TEXT".to_owned())?;
+    let mut options = LoopOptions::new(goal);
+    if let Some(id) = parsed.value("session") {
+        options.session_id = id.to_owned();
+    }
+    options.privacy = match parsed.value("privacy") {
+        Some("local") | None => Privacy::Local,
+        Some("byok") => Privacy::Byok,
+        Some("cloud") => Privacy::Cloud,
+        Some(other) => return Err(format!("invalid --privacy: {other}")),
+    };
+    options.approval_policy = match parsed.value("approval") {
+        Some("never") => ApprovalPolicy::Never,
+        Some("always") => ApprovalPolicy::Always,
+        Some("on-high-risk") | None => ApprovalPolicy::OnHighRisk,
+        Some(other) => return Err(format!("invalid --approval: {other}")),
+    };
+    options.model = parsed.value("model").map(str::to_owned);
+    options.resume = parsed.has("resume");
+    if let Some(v) = parsed.value("verify") {
+        options.verify_command = v.split_whitespace().map(str::to_owned).collect();
+    }
+    let mut budget = Budget::default();
+    if let Some(v) = parsed.value("budget-tokens") {
+        budget.max_tokens = Some(
+            v.parse::<u32>()
+                .map_err(|_| format!("invalid --budget-tokens: {v}"))?,
+        );
+    }
+    if let Some(v) = parsed.value("budget-cost-micros") {
+        budget.max_cost_micros = Some(
+            v.parse::<u64>()
+                .map_err(|_| format!("invalid --budget-cost-micros: {v}"))?,
+        );
+    }
+    options.budget = budget;
+    Ok(options)
+}
+
+fn open_engine(parsed: &Parsed) -> Result<Engine, String> {
+    let options = build_options(parsed)?;
+    Engine::open(&options)
+}
+
+fn cmd_run(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
             return 2;
         }
     };
-
-    match engine.runtime().run(&card) {
-        Ok(outcome) => {
-            print_json(&json!({ "result": outcome.result }));
-            eprintln!("{}", summary_line(&outcome));
-            match outcome.result.status {
-                ResultStatus::Done => 0,
-                _ => 1,
-            }
+    let opts = match build_loop_options(&parsed) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
         }
-        Err(RuntimeError::PlanRejected(reason)) => {
-            eprintln!("plan approval rejected: {reason}");
-            1
-        }
-        Err(other) => {
-            eprintln!("run failed: {other}");
-            1
-        }
-    }
-}
-
-/// 执行摘要（stderr；stdout 只走 RESULT-BLOCK）。
-fn summary_line(outcome: &RunOutcome) -> String {
-    let report = &outcome.report;
-    let approval = match &outcome.plan_approval {
-        Some(decision) if decision.approved => "plan_approval=approved".to_owned(),
-        Some(_) => "plan_approval=rejected".to_owned(),
-        None => "plan_approval=skipped".to_owned(),
     };
-    format!(
-        "task {} {}: subtasks {}/{} done, {} failed, {} cancelled | attempts {} | {}ms | {approval}",
-        report.task_code,
-        report.status,
-        report.done,
-        report.total,
-        report.failed,
-        report.cancelled,
-        report.attempts_total,
-        report.elapsed_ms,
-    )
+    let engine = match open_engine(&parsed) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("engine init failed: {e}");
+            return 2;
+        }
+    };
+    let recovered = engine.recover_pending_approvals();
+    if recovered > 0 {
+        eprintln!("[recover] denied {recovered} stale approval(s) fail-safe");
+    }
+
+    let json_mode = parsed.has("json");
+    match engine.loop_kernel.run(&opts) {
+        Ok(outcome) => {
+            render(&outcome, json_mode);
+            if outcome.status == ResultStatus::Done { 0 } else { 1 }
+        }
+        Err(err) => {
+            eprintln!("loop failed: {err}");
+            1
+        }
+    }
 }
 
-/// 交互审批线程：stderr 提示 → stdin 读一行 → 回送决定。
-///
-/// EOF 或无法解析 → 拒绝并退出线程；响应端随之释放，后续门禁立即得到拒绝
-/// （fail-safe，且不必空等 `approval_timeout`）。
-fn spawn_interactive_approval(responder: ApprovalResponder) {
-    thread::spawn(move || {
-        let mut stdin = std::io::stdin().lock();
-        let mut line = String::new();
-        while let Some(req) = responder.recv_request() {
-            eprint!(
-                "[approval] {} task={} risk={} tool={} detail={} — approve? [y/N] ",
-                req.kind.as_str(),
-                req.task_code,
-                req.risk.as_str(),
-                req.tool.as_deref().unwrap_or("-"),
-                compact_detail(&req.detail),
-            );
-            let _ = std::io::stderr().flush();
-            line.clear();
-            match stdin.read_line(&mut line) {
-                Ok(0) | Err(_) => {
-                    let _ = responder.respond(
-                        &req.code,
-                        ApprovalDecision::rejected("cli", "no answer (stdin closed)"),
-                    );
-                    break;
-                }
-                Ok(_) => {
-                    if !responder.respond(&req.code, parse_decision(line.trim())) {
-                        break;
-                    }
+fn cmd_repl(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let engine = match open_engine(&parsed) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("engine init failed: {e}");
+            return 2;
+        }
+    };
+    let recovered = engine.recover_pending_approvals();
+    if recovered > 0 {
+        eprintln!("[recover] denied {recovered} stale approval(s) fail-safe");
+    }
+    let mut loop_opts = match build_loop_options(&Parsed {
+        positionals: Vec::new(),
+        opts: parsed.opts.clone(),
+    })
+    .or_else(|_| build_loop_options(&Parsed {
+        positionals: vec!["interactive".to_owned()],
+        opts: parsed.opts.clone(),
+    })) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    loop_opts.goal.clear();
+    loop_opts.resume = true;
+    let session_id = loop_opts.session_id.clone();
+    let json_mode = parsed.has("json");
+
+    eprintln!(
+        "NexusAgent {} · session {} · workspace {}\n输入目标开始自主循环；/help 查看命令，/exit 退出。",
+        crate::VERSION,
+        session_id,
+        engine.options.workspace_root.display()
+    );
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    loop {
+        print!("\n> ");
+        let _ = std::io::stdout().flush();
+        line.clear();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("read stdin: {err}");
+                return 1;
+            }
+        }
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        match input {
+            "/exit" | "/quit" | ":q" => break,
+            "/help" => {
+                eprintln!("/exit 退出 · /clear 清空会话 · /compact 压缩历史 · /session 查看会话号");
+                continue;
+            }
+            "/session" => {
+                println!("{session_id}");
+                continue;
+            }
+            "/clear" => match engine.store.clear_transcripts(&session_id) {
+                Ok(n) => eprintln!("cleared {n} transcript entries"),
+                Err(e) => eprintln!("clear failed: {e}"),
+            },
+            "/compact" => match engine.loop_kernel.compact(&session_id, 4) {
+                Ok(n) => eprintln!("compacted {n} entries"),
+                Err(e) => eprintln!("compact failed: {e}"),
+            },
+            _ => {
+                loop_opts.goal = input.to_owned();
+                match engine.loop_kernel.run(&loop_opts) {
+                    Ok(outcome) => render(&outcome, json_mode),
+                    Err(err) => eprintln!("loop failed: {err}"),
                 }
             }
         }
-    });
+    }
+    0
 }
 
-/// 决定解析：`y*` 批准；`n*` 拒绝（可带 `: 原因`）；其余一律拒绝。
-fn parse_decision(line: &str) -> ApprovalDecision {
-    let mut chars = line.chars();
-    match chars.next() {
-        Some('y') | Some('Y') => ApprovalDecision::approved("cli"),
-        Some('n') | Some('N') => {
-            let reason = line[1..].trim_start_matches([':', '－', '-', ' ']).trim();
-            if reason.is_empty() {
-                ApprovalDecision::rejected("cli", "denied at prompt")
+fn render(outcome: &LoopOutcome, json_mode: bool) {
+    if json_mode {
+        let mut stdout = std::io::stdout();
+        for event in &outcome.events {
+            if let Ok(line) = serde_json::to_string(event) {
+                let _ = writeln!(stdout, "{line}");
+            }
+        }
+        let _ = writeln!(stdout, "{}", json!({"outcome": outcome}));
+        let _ = stdout.flush();
+        return;
+    }
+    for event in &outcome.events {
+        render_event(event);
+    }
+    eprintln!(
+        "[done] status={:?} rounds={} self_repairs={} verdict={} exit={:?} usage={:?}",
+        outcome.status,
+        outcome.rounds,
+        outcome.evidence.rounds,
+        outcome.evidence.verdict,
+        outcome.evidence.exit_code,
+        outcome.evidence.usage,
+    );
+    if !outcome.summary.is_empty() {
+        println!("{}", outcome.summary);
+    }
+}
+
+fn render_event(event: &LoopEvent) {
+    let payload = &event.payload;
+    match event.kind.as_str() {
+        "loop_start" => eprintln!(
+            "[loop] session={} privacy={} approval={}",
+            event.session_id,
+            payload["privacy"].as_str().unwrap_or("-"),
+            payload["approval_policy"].as_str().unwrap_or("-"),
+        ),
+        "model_text" => {
+            if let Some(text) = payload["text"].as_str()
+                && !text.is_empty()
+            {
+                println!("{text}");
+            }
+        }
+        "tool_call" => eprintln!(
+            "› {} {}",
+            payload["tool"].as_str().unwrap_or("?"),
+            truncate(&payload["args"].to_string(), 300)
+        ),
+        "tool_result" => eprintln!(
+            "  {} {}",
+            if payload["ok"].as_bool().unwrap_or(false) {
+                "✓"
             } else {
-                ApprovalDecision::rejected("cli", reason)
-            }
+                "✗"
+            },
+            truncate(payload["content"].as_str().unwrap_or(""), 300)
+        ),
+        "approval" => eprintln!(
+            "[approval] {} tool={} approved={} actor={}",
+            payload["kind"].as_str().unwrap_or("-"),
+            payload["tool"].as_str().unwrap_or("-"),
+            payload["approved"].as_bool().unwrap_or(false),
+            payload["actor"].as_str().unwrap_or("-"),
+        ),
+        "verification" => eprintln!(
+            "[verify] passed={} exit={:?} verdict={}",
+            payload["passed"].as_bool().unwrap_or(false),
+            payload["exit_code"].as_i64(),
+            payload["verdict"].as_str().unwrap_or("-"),
+        ),
+        "self_repair" => eprintln!("[repair] {}", truncate(&payload.to_string(), 300)),
+        "tool_preflight" | "model_error" => {
+            eprintln!("[{}] {}", event.kind, truncate(&payload.to_string(), 300))
         }
-        _ => ApprovalDecision::rejected("cli", format!("unrecognized answer: {line}")),
+        "loop_end" => eprintln!("[end] {}", truncate(&payload.to_string(), 300)),
+        _ => {}
     }
 }
 
-/// 审批明细单行化（stderr 提示不撑爆终端）。
-fn compact_detail(detail: &Value) -> String {
-    let text = detail.to_string();
-    const LIMIT: usize = 240;
-    if text.chars().count() <= LIMIT {
-        return text;
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let head: String = s.chars().take(max).collect();
+        format!("{head}…")
     }
-    let head: String = text.chars().take(LIMIT).collect();
-    format!("{head}…")
 }
 
-// ---------------------------------------------------------------------------
-// status / audit / tools（只读，无需模型配置）
-// ---------------------------------------------------------------------------
-
-fn open_store(parsed: &Parsed) -> Result<Store, String> {
+fn open_store(parsed: &Parsed) -> Result<nexus_store::Store, String> {
     let path = parsed
         .value("db")
         .map(PathBuf::from)
@@ -299,734 +473,9 @@ fn open_store(parsed: &Parsed) -> Result<Store, String> {
     {
         let _ = std::fs::create_dir_all(parent);
     }
-    Store::open(&path).map_err(|err| format!("open store {}: {err}", path.display()))
+    nexus_store::Store::open(&path)
+        .map_err(|e| format!("open store {}: {e}", path.display()))
 }
-
-fn cmd_status(parsed: &Parsed) -> i32 {
-    let Some(code) = parsed.positionals.first() else {
-        eprintln!("status requires a task code");
-        return 2;
-    };
-    let store = match open_store(parsed) {
-        Ok(store) => store,
-        Err(err) => {
-            eprintln!("{err}");
-            return 1;
-        }
-    };
-    match status_json(&store, code) {
-        Ok(value) => {
-            print_json(&value);
-            0
-        }
-        Err(err) => {
-            eprintln!("{err}");
-            1
-        }
-    }
-}
-
-pub(crate) fn status_json(store: &Store, code: &str) -> Result<Value, String> {
-    let tasks = store.list_tasks(None).map_err(|err| err.to_string())?;
-    let summary = tasks
-        .iter()
-        .find(|task| task.code == code)
-        .ok_or_else(|| format!("task not found: {code}"))?;
-    let subtasks = store.list_subtasks(code).map_err(|err| err.to_string())?;
-    Ok(json!({
-        "code": code,
-        "goal": summary.goal,
-        "status": summary.status,
-        "created_ms": summary.created_ms,
-        "subtasks": subtasks.iter().map(subtask_json).collect::<Vec<_>>(),
-    }))
-}
-
-fn cmd_audit(parsed: &Parsed) -> i32 {
-    let Some(code) = parsed.positionals.first() else {
-        eprintln!("audit requires a task code");
-        return 2;
-    };
-    let limit = match parsed.value("limit") {
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(value) => value.clamp(1, MAX_AUDIT_LIMIT),
-            Err(_) => {
-                eprintln!("invalid --limit: {raw}");
-                return 2;
-            }
-        },
-        None => DEFAULT_AUDIT_LIMIT,
-    };
-    let store = match open_store(parsed) {
-        Ok(store) => store,
-        Err(err) => {
-            eprintln!("{err}");
-            return 1;
-        }
-    };
-    let entries = match store.query_audit(Some(code), parsed.value("kind"), limit) {
-        Ok(entries) => entries,
-        Err(err) => {
-            eprintln!("{err}");
-            return 1;
-        }
-    };
-    print_json(&json!({
-        "code": code,
-        "count": entries.len(),
-        "entries": entries.iter().map(audit_json).collect::<Vec<_>>(),
-    }));
-    0
-}
-
-fn cmd_tools() -> i32 {
-    let specs = ToolHost::new(HostConfig::default()).registry().list_specs();
-    print_json(&json!({
-        "tools": specs.iter().map(|spec| json!({
-            "name": spec.name,
-            "description": spec.description,
-            "input_schema": spec.parameters,
-            "permissions": spec.permissions,
-        })).collect::<Vec<_>>(),
-    }));
-    0
-}
-
-// ---------------------------------------------------------------------------
-// bundle export / import / verify（M2：TASK-BUNDLE/v1 跨形态可移植快照）
-// ---------------------------------------------------------------------------
-
-fn read_bundle(path: &str) -> std::result::Result<TaskBundle, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| format!("read bundle {path}: {err}"))?;
-    let bundle: TaskBundle =
-        serde_json::from_str(&text).map_err(|err| format!("invalid bundle {path}: {err}"))?;
-    validate_bundle(&bundle).map_err(|err| format!("invalid bundle {path}: {err}"))?;
-    Ok(bundle)
-}
-
-fn cmd_bundle(parsed: &Parsed) -> i32 {
-    let Some(action) = parsed.positionals.first().map(String::as_str) else {
-        eprintln!("bundle requires export|import|verify");
-        return 2;
-    };
-    match action {
-        "export" => {
-            let Some(code) = parsed.positionals.get(1) else {
-                eprintln!("bundle export requires a task code");
-                return 2;
-            };
-            let store = match open_store(parsed) {
-                Ok(store) => store,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 1;
-                }
-            };
-            let bundle = match store.export_bundle(code) {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    eprintln!("export bundle {code}: {err}");
-                    return 1;
-                }
-            };
-            let text = serde_json::to_string_pretty(&bundle).unwrap_or_default();
-            match parsed.value("out") {
-                Some(path) => {
-                    if let Err(err) = std::fs::write(path, format!("{text}\n")) {
-                        eprintln!("write bundle {path}: {err}");
-                        return 1;
-                    }
-                    eprintln!("exported {code} -> {path} (fingerprint={})", bundle_fingerprint(&bundle));
-                }
-                None => println!("{text}"),
-            }
-            0
-        }
-        "import" => {
-            let Some(path) = parsed.positionals.get(1) else {
-                eprintln!("bundle import requires FILE");
-                return 2;
-            };
-            let bundle = match read_bundle(path) {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 2;
-                }
-            };
-            let store = match open_store(parsed) {
-                Ok(store) => store,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 1;
-                }
-            };
-            if let Err(err) = store.import_bundle(&bundle) {
-                eprintln!("import bundle {path}: {err}");
-                return 1;
-            }
-            print_json(&json!({
-                "ok": true,
-                "task_code": bundle.task.code,
-                "fingerprint": bundle_fingerprint(&bundle),
-            }));
-            0
-        }
-        "verify" => {
-            let Some(path) = parsed.positionals.get(1) else {
-                eprintln!("bundle verify requires FILE");
-                return 2;
-            };
-            let bundle = match read_bundle(path) {
-                Ok(bundle) => bundle,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return 2;
-                }
-            };
-            print_json(&json!({
-                "ok": true,
-                "task_code": bundle.task.code,
-                "task_status": bundle.task_status,
-                "subtasks": bundle.subtasks.len(),
-                "audit": bundle.audit.len(),
-                "fingerprint": bundle_fingerprint(&bundle),
-            }));
-            0
-        }
-        other => {
-            eprintln!("unknown bundle action: {other}");
-            2
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// M8 自适应智能层：adaptive / memory / skills / skill / replans
-// ---------------------------------------------------------------------------
-
-fn engine_from(parsed: &Parsed) -> std::result::Result<crate::engine::Engine, String> {
-    let mut options = EngineOptions::portable_defaults();
-    if let Some(v) = parsed.value("workspace") {
-        options.workspace_root = PathBuf::from(v);
-    }
-    if let Some(v) = parsed.value("db") {
-        options.db_path = PathBuf::from(v);
-    }
-    if let Some(v) = parsed.value("config") {
-        options.config_path = Some(PathBuf::from(v));
-    }
-    let gate: Arc<dyn ApprovalGate> = if parsed.has("yes") {
-        Arc::new(PolicyGate::auto_approve())
-    } else {
-        let (gate, responder) = ChannelGate::pair(options.approval_timeout);
-        spawn_interactive_approval(responder);
-        gate
-    };
-    crate::engine::Engine::open(&options, gate, None).map_err(|e| format!("engine init failed: {e}"))
-}
-
-fn cmd_adaptive(parsed: &Parsed) -> i32 {
-    let Some(goal) = parsed.positionals.first() else {
-        eprintln!("adaptive requires --goal TEXT or positional goal");
-        return 2;
-    };
-    let goal = parsed.value("goal").unwrap_or(goal.as_str());
-    let engine = match engine_from(parsed) {
-        Ok(engine) => engine,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
-    let privacy = match parsed.value("privacy") {
-        Some("byok") => Privacy::Byok,
-        Some("cloud") => Privacy::Cloud,
-        _ => Privacy::Local,
-    };
-    let approval_policy = match parsed.value("approval") {
-        Some("always") => ApprovalPolicy::Always,
-        Some("never") => ApprovalPolicy::Never,
-        _ => ApprovalPolicy::OnHighRisk,
-    };
-    let options = AdaptiveOptions {
-        max_replans: parsed
-            .value("max-replans")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2),
-        max_review_rounds: parsed
-            .value("max-review-rounds")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2),
-        self_consistency: parsed
-            .value("self-consistency")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1),
-        allow_llm_plan: !parsed.has("offline-plan"),
-        // 编码智能体能力面：编码类目标走目标驱动迭代循环（对标 WorkBuddy Code /
-        // Trae），非编码目标维持动态规划 + DAG 调度；两者默认均开启，可用
-        // --no-coding-loop / --no-repo-context 显式关闭。
-        coding_loop: nexus_runtime::planner::parse_bool_flag(parsed.value("coding-loop"))
-            .unwrap_or_else(|| !parsed.has("no-coding-loop")),
-        repo_context: nexus_runtime::planner::parse_bool_flag(parsed.value("repo-context"))
-            .unwrap_or_else(|| !parsed.has("no-repo-context")),
-        ..Default::default()
-    };
-    match engine.runtime().run_adaptive(
-        goal,
-        Constraints {
-            privacy,
-            ..Default::default()
-        },
-        approval_policy,
-        &options,
-    ) {
-        Ok(outcome) => {
-            let status = outcome.status;
-            print_json(&json!({
-                "code": outcome.code,
-                "base_code": outcome.base_code,
-                "rounds": outcome.rounds,
-                "status": status,
-                "replans": outcome.replans,
-                "memories_used": outcome.memories_used.iter().map(|m| json!({
-                    "id": m.id, "title": m.title, "hits": m.hits
-                })).collect::<Vec<_>>(),
-                "skills_distilled": outcome.skills_distilled.iter().map(|s| json!({
-                    "id": s.id, "name": s.name, "enabled": s.enabled, "approval_required": s.approval_required
-                })).collect::<Vec<_>>(),
-                "clarifications": outcome.clarifications.iter().map(|c| json!({
-                    "question": c.question, "assumption": c.assumption
-                })).collect::<Vec<_>>(),
-                "cases_distilled": outcome.cases_distilled.iter().map(|c| json!({
-                    "id": c.id, "outcome": c.outcome, "score": c.score, "hits": c.hits
-                })).collect::<Vec<_>>(),
-                "reflections": outcome.reflections.len(),
-                "feedback": outcome.feedback.len(),
-                "result": outcome.runs.last().map(|r| &r.result),
-            }));
-            if status == ResultStatus::Done { 0 } else { 1 }
-        }
-        Err(RuntimeError::PlanRejected(reason)) => {
-            eprintln!("plan approval rejected: {reason}");
-            1
-        }
-        Err(e) => {
-            eprintln!("adaptive run failed: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_memory(parsed: &Parsed) -> i32 {
-    let Some(action) = parsed.positionals.first().map(String::as_str) else {
-        eprintln!("memory requires search|save|list|delete");
-        return 2;
-    };
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    match action {
-        "search" => {
-            let query = parsed.positionals.get(1).map(String::as_str).unwrap_or("");
-            let limit = parsed.value("limit").and_then(|v| v.parse().ok()).unwrap_or(10);
-            match store.search_agent_memories(query, None, limit) {
-                Ok(rows) => {
-                    print_json(&json!({"count": rows.len(), "memories": rows}));
-                    0
-                }
-                Err(e) => {
-                    eprintln!("memory search: {e}");
-                    1
-                }
-            }
-        }
-        "list" => {
-            let limit = parsed.value("limit").and_then(|v| v.parse().ok()).unwrap_or(50);
-            match store.list_agent_memories(parsed.value("scope"), None, limit) {
-                Ok(rows) => {
-                    print_json(&json!({"count": rows.len(), "memories": rows}));
-                    0
-                }
-                Err(e) => {
-                    eprintln!("memory list: {e}");
-                    1
-                }
-            }
-        }
-        "save" => {
-            let (Some(title), Some(content)) = (parsed.value("title"), parsed.value("content")) else {
-                eprintln!("memory save requires --title and --content");
-                return 2;
-            };
-            let input = nexus_store::AgentMemoryInput {
-                id: parsed
-                    .value("id")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("mem-{}", nexus_runtime::planner::short_hash(&format!("{title}{content}")))),
-                scope: parsed.value("scope").unwrap_or("global").to_owned(),
-                tenant_id: parsed.value("tenant").unwrap_or("").to_owned(),
-                task_code: parsed.value("task").unwrap_or("").to_owned(),
-                kind: parsed.value("kind").unwrap_or("lesson").to_owned(),
-                title: title.to_owned(),
-                content: content.to_owned(),
-                tags: parsed
-                    .value("tags")
-                    .map(|s| s.split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect())
-                    .unwrap_or_default(),
-                score: parsed.value("score").and_then(|v| v.parse().ok()).unwrap_or(1.0),
-            };
-            match store.save_agent_memory(input) {
-                Ok(m) => {
-                    print_json(&json!({"memory": m}));
-                    0
-                }
-                Err(e) => {
-                    eprintln!("memory save: {e}");
-                    1
-                }
-            }
-        }
-        "delete" => {
-            let Some(id) = parsed.positionals.get(1) else {
-                eprintln!("memory delete requires ID");
-                return 2;
-            };
-            match store.delete_agent_memory(id) {
-                Ok(true) => {
-                    print_json(&json!({"ok": true, "id": id}));
-                    0
-                }
-                Ok(false) => {
-                    eprintln!("memory not found: {id}");
-                    1
-                }
-                Err(e) => {
-                    eprintln!("memory delete: {e}");
-                    1
-                }
-            }
-        }
-        other => {
-            eprintln!("unknown memory action: {other}");
-            2
-        }
-    }
-}
-
-fn cmd_skills(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    match store.list_agent_skills(parsed.has("enabled-only")) {
-        Ok(skills) => {
-            print_json(&json!({"count": skills.len(), "skills": skills}));
-            0
-        }
-        Err(e) => {
-            eprintln!("skills: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_skill(parsed: &Parsed) -> i32 {
-    let Some(action) = parsed.positionals.first().map(String::as_str) else {
-        eprintln!("skill requires enable|disable|delete");
-        return 2;
-    };
-    let Some(name) = parsed.positionals.get(1) else {
-        eprintln!("skill {action} requires NAME or ID");
-        return 2;
-    };
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let result = match action {
-        "enable" => store.set_agent_skill_enabled(name, true),
-        "disable" => store.set_agent_skill_enabled(name, false),
-        "delete" => store.delete_agent_skill(name),
-        other => {
-            eprintln!("unknown skill action: {other}");
-            return 2;
-        }
-    };
-    match result {
-        Ok(true) => {
-            print_json(&json!({"ok": true, "skill": name, "action": action}));
-            0
-        }
-        Ok(false) => {
-            eprintln!("skill not found: {name}");
-            1
-        }
-        Err(e) => {
-            eprintln!("skill {action}: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_replans(parsed: &Parsed) -> i32 {
-    let Some(code) = parsed.positionals.first() else {
-        eprintln!("replans requires a base task code");
-        return 2;
-    };
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    match store.list_agent_replans(code) {
-        Ok(replans) => {
-            print_json(&json!({"count": replans.len(), "replans": replans}));
-            0
-        }
-        Err(e) => {
-            eprintln!("replans: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_reflections(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let limit = parsed
-        .value("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50);
-    match store.list_agent_reflections(parsed.positionals.first().map(String::as_str), limit) {
-        Ok(reflections) => {
-            print_json(&json!({"count": reflections.len(), "reflections": reflections}));
-            0
-        }
-        Err(e) => {
-            eprintln!("reflections: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_templates(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    match store.list_agent_plan_templates(parsed.has("enabled-only"), parsed.value("tenant")) {
-        Ok(templates) => {
-            print_json(&json!({"count": templates.len(), "templates": templates}));
-            0
-        }
-        Err(e) => {
-            eprintln!("templates: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_template(parsed: &Parsed) -> i32 {
-    let Some(action) = parsed.positionals.first().map(String::as_str) else {
-        eprintln!("template requires enable|disable|delete");
-        return 2;
-    };
-    let Some(id) = parsed.positionals.get(1) else {
-        eprintln!("template {action} requires ID");
-        return 2;
-    };
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let result = match action {
-        "enable" => store.set_agent_plan_template_enabled(id, true),
-        "disable" => store.set_agent_plan_template_enabled(id, false),
-        "delete" => store.delete_agent_plan_template(id),
-        other => {
-            eprintln!("unknown template action: {other}");
-            return 2;
-        }
-    };
-    match result {
-        Ok(true) => {
-            print_json(&json!({"ok": true, "template": id, "action": action}));
-            0
-        }
-        Ok(false) => {
-            eprintln!("template not found: {id}");
-            1
-        }
-        Err(e) => {
-            eprintln!("template {action}: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_feedback(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let limit = parsed
-        .value("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50);
-    match store.list_agent_feedback(
-        parsed.value("tenant"),
-        parsed.value("type"),
-        parsed.value("target"),
-        limit,
-    ) {
-        Ok(feedback) => {
-            print_json(&json!({"count": feedback.len(), "feedback": feedback}));
-            0
-        }
-        Err(e) => {
-            eprintln!("feedback: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_cases(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let limit = parsed
-        .value("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50);
-    match store.list_agent_cases(parsed.value("tenant"), parsed.value("outcome"), limit) {
-        Ok(cases) => {
-            print_json(&json!({"count": cases.len(), "cases": cases}));
-            0
-        }
-        Err(e) => {
-            eprintln!("cases: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_candidates(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let limit = parsed
-        .value("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50);
-    match store.list_plan_candidates(parsed.value("code"), parsed.value("tenant"), limit) {
-        Ok(candidates) => {
-            print_json(&json!({"count": candidates.len(), "candidates": candidates}));
-            0
-        }
-        Err(e) => {
-            eprintln!("candidates: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_codemap(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let limit = parsed
-        .value("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(100);
-    if let Some(root) = parsed.value("workspace") {
-        let indexed = nexus_runtime::index_workspace(
-            std::path::Path::new(root),
-            parsed.value("tenant").unwrap_or(""),
-        );
-        if let Err(e) = store.save_repo_files(&indexed) {
-            eprintln!("codemap index: {e}");
-            return 1;
-        }
-    }
-    match store.list_repo_files(parsed.value("tenant"), limit) {
-        Ok(files) => {
-            print_json(&json!({"count": files.len(), "files": files}));
-            0
-        }
-        Err(e) => {
-            eprintln!("codemap: {e}");
-            1
-        }
-    }
-}
-
-fn cmd_changes(parsed: &Parsed) -> i32 {
-    let store = match open_store(parsed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
-    };
-    let limit = parsed
-        .value("limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(50);
-    match store.list_change_sets(parsed.value("code"), parsed.value("tenant"), limit) {
-        Ok(changes) => {
-            print_json(&json!({"count": changes.len(), "changes": changes}));
-            0
-        }
-        Err(e) => {
-            eprintln!("changes: {e}");
-            1
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 输出
-// ---------------------------------------------------------------------------
 
 fn print_json(value: &Value) {
     let mut stdout = std::io::stdout();
@@ -1035,37 +484,232 @@ fn print_json(value: &Value) {
     let _ = stdout.flush();
 }
 
+fn cmd_audit(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let limit = match parsed.limit() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let store = match open_store(&parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.query_audit(parsed.value("session"), parsed.value("kind"), limit) {
+        Ok(entries) => {
+            print_json(&json!({
+                "count": entries.len(),
+                "entries": entries.iter().map(|e| json!({
+                    "seq": e.seq, "ts_ms": e.ts_ms, "kind": e.kind,
+                    "session_id": e.session_id, "actor": e.actor, "payload": e.payload,
+                })).collect::<Vec<_>>(),
+            }));
+            0
+        }
+        Err(e) => {
+            eprintln!("audit query: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_transcript(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let Some(session) = parsed.value("session") else {
+        eprintln!("transcript requires --session ID");
+        return 2;
+    };
+    let limit = match parsed.limit() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let store = match open_store(&parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.query_transcripts(session, limit) {
+        Ok(entries) => {
+            print_json(&json!({
+                "session_id": session,
+                "count": entries.len(),
+                "entries": entries.iter().map(|e| json!({
+                    "seq": e.seq, "role": e.role, "content": e.content,
+                    "tool_calls": e.tool_calls, "tool_call_id": e.tool_call_id, "ts_ms": e.ts_ms,
+                })).collect::<Vec<_>>(),
+            }));
+            0
+        }
+        Err(e) => {
+            eprintln!("transcript query: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_clear(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let Some(session) = parsed.value("session") else {
+        eprintln!("clear requires --session ID");
+        return 2;
+    };
+    let store = match open_store(&parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.clear_transcripts(session) {
+        Ok(n) => {
+            print_json(&json!({"session_id": session, "cleared": n}));
+            0
+        }
+        Err(e) => {
+            eprintln!("clear failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_approvals(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let store = match open_store(&parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.list_pending_approvals() {
+        Ok(rows) => {
+            print_json(&json!({
+                "count": rows.len(),
+                "approvals": rows.iter().map(|r| json!({
+                    "code": r.code, "session_id": r.session_id, "kind": r.kind,
+                    "risk": r.risk, "tool": r.tool, "detail": r.detail,
+                    "requested_ms": r.requested_ms,
+                })).collect::<Vec<_>>(),
+            }));
+            0
+        }
+        Err(e) => {
+            eprintln!("approvals query: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_tools() -> i32 {
+    let specs = nexus_tools::ToolHost::new(nexus_tools::HostConfig::default())
+        .registry()
+        .list_specs();
+    print_json(&json!({
+        "count": specs.len(),
+        "tools": specs.iter().map(|s| json!({
+            "name": s.name, "description": s.description,
+            "input_schema": s.parameters, "permissions": s.permissions,
+        })).collect::<Vec<_>>(),
+    }));
+    0
+}
+
+fn cmd_doctor(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let options = match build_options(&parsed) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let config_ok = nexus_model::ModelConfig::load(&options.config_path).is_ok();
+    let store_ok = open_store(&parsed).is_ok();
+    let mut ready = false;
+    if config_ok {
+        let cfg = nexus_model::ModelConfig::load(&options.config_path).unwrap();
+        let mut price = nexus_model::PriceTable::with_defaults();
+        for (m, p) in &cfg.prices {
+            price.insert(m.clone(), *p);
+        }
+        if let Ok(router) = nexus_model::Router::new(&cfg, None, price) {
+            ready = router.has_provider_for(options.privacy);
+        }
+    }
+    print_json(&json!({
+        "version": crate::VERSION,
+        "protocol_version": nexus_protocol::PROTOCOL_VERSION,
+        "workspace_root": options.workspace_root,
+        "db_path": options.db_path,
+        "config_path": options.config_path,
+        "config_ok": config_ok,
+        "store_ok": store_ok,
+        "provider_ready": ready,
+        "privacy": format!("{:?}", options.privacy).to_lowercase(),
+        "shell_whitelist": options.shell_whitelist,
+    }));
+    if config_ok && store_ok && ready { 0 } else { 1 }
+}
+
 pub fn usage() {
     eprintln!(
-        "usage: nexus-server <command> [options]\n\ncommands:\n  \
-         mcp (--mcp)                  start stdio MCP server (JSON-RPC 2.0)\n  \
-         run --card FILE              legacy DAG entry: execute a TASK-CARD/v1\n  \
-         (compat alias; prefer `adaptive` for coding goals);\n  \
-         RESULT-BLOCK JSON → stdout\n  \
-         [--workspace DIR] [--db PATH] [--config PATH] [--yes]\n  \
-         status CODE [--db PATH]      print task status and subtasks as JSON\n  \
-         audit CODE [--db PATH] [--kind K] [--limit N]\n  \
-         print audit ledger as JSON\n  \
-         tools                        list builtin tools as JSON\n  \
-         bundle export CODE [--out FILE] [--db PATH]\n  \
-         export TASK-BUNDLE/v1 (card + status + subtasks + audit)\n  \
-         bundle import FILE [--db PATH]  import bundle into a store\n  \
-         bundle verify FILE              validate bundle and print fingerprint\n  \
-         adaptive --goal TEXT            coding agent: coding goals run a goal-driven\n  \
-         iterate loop (sensing→edit/verify→self-repair, aligned with\n  \
-         WorkBuddy Code / Trae); non-coding goals run dynamic DAG planning\n  \
-         [--max-replans N] [--max-review-rounds N] [--self-consistency N] [--offline-plan]\n  \
-         [--coding-loop T|F] [--no-coding-loop] [--repo-context T|F] [--no-repo-context]\n  \
-         memory search|list|save|delete  manage cross-task memory ledger\n  \
-         skills [--enabled-only] / skill enable|disable|delete NAME\n  \
-         replans CODE                    print adaptive replan ledger as JSON\n  \
-         reflections [CODE] [--limit N]  print structured self-reflections\n  \
-         templates [--enabled-only] [--tenant T] / template enable|disable|delete ID\n  \
-         feedback [--type T] [--target ID] [--tenant T] [--limit N]  print experience feedback ledger\n  \
-         cases [--outcome S] [--tenant T] [--limit N]  print case reasoning ledger\n  \
-         candidates [--code TASK] [--tenant T] [--limit N]  print plan candidate tournament ledger\n  \
-         codemap [--workspace DIR] [--tenant T] [--limit N]  index/list local RepoMap ledger\n  \
-         changes [--code TASK] [--tenant T] [--limit N]  print change impact & verification plans\n  \
-         --version | -h               print version / this help"
+        "NexusAgent {} — Claude Code 式终端自主循环内核\n\n\
+         usage: nexus-server <command> [options]\n\n\
+         commands:\n  \
+         (default) / repl               交互式终端（/exit /clear /compact /help）\n  \
+         run --goal TEXT               单次自主循环（流式事件 + 验证证据）\n  \
+         audit [--session ID] [--kind K] [--limit N]\n  \
+         transcript --session ID [--limit N]\n  \
+         clear --session ID            清空会话记录\n  \
+         approvals                     列出待决审批\n  \
+         tools                         列出内置工具\n  \
+         doctor                        配置与 provider 诊断\n\n\
+         common options:\n  \
+         --workspace DIR --db PATH --config PATH --model NAME\n  \
+         --privacy local|byok|cloud --approval on-high-risk|always|never\n  \
+         --gate tty|auto|deny --yes --verify \"CMD ARGS\" --verify-timeout SECS\n  \
+         --shell-allow \"cargo,python,git\" --max-tool-rounds N\n  \
+         --budget-tokens N --budget-cost-micros N --session ID --resume --json",
+        crate::VERSION
     );
 }
