@@ -182,6 +182,8 @@ fn tools_list_exposes_console_tool_surface() {
             "feedback_list",
             // M11 案例推理账本
             "case_list",
+            // M12 候选计划评估账本
+            "candidate_list",
             // T8 控制台工具面
             "tasks",
             "task_cancel",
@@ -1026,7 +1028,7 @@ fn degraded_session_serves_protocol_and_rejects_tasks() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
     )
     .expect("resp");
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 23);
 
     // 任务类工具明确回绝并带上原因（同步，不派发 worker）。
     for (id, name, args) in [
@@ -1044,4 +1046,40 @@ fn degraded_session_serves_protocol_and_rejects_tasks() {
         assert!(text.contains("model config missing"), "{text}");
     }
     assert!(frames.try_recv().is_err());
+}
+
+#[test]
+fn m12_candidate_list_tool_returns_ledger() {
+    let server = MockServer::start(scripted(vec![]));
+    let ws = TempWorkspace::new("mcp-candidate-list");
+    let (session, _frames, _decisions, store) =
+        harness(&server.url, Arc::new(PolicyGate::deny_all()), &ws);
+    store
+        .save_plan_candidates(&[nexus_store::PlanCandidateInput {
+            id: "cand-mcp-1".into(),
+            task_code: "T-MCP".into(),
+            round: 1,
+            strategy: "coding".into(),
+            dag: json!([{"id": "requirements"}]),
+            score: 2.0,
+            reasons: vec!["研发闭环含独立测试验证阶段".into()],
+            selected: true,
+            tenant_id: String::new(),
+        }])
+        .expect("save candidate");
+
+    let resp = send(
+        &session,
+        &call(
+            77,
+            "candidate_list",
+            json!({"task_code": "T-MCP", "limit": 10}),
+        ),
+    )
+    .expect("response");
+    let data = payload_of(&resp);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["candidates"][0]["id"], "cand-mcp-1");
+    assert_eq!(data["candidates"][0]["strategy"], "coding");
+    assert_eq!(data["candidates"][0]["selected"], true);
 }

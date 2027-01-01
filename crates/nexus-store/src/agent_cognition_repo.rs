@@ -352,7 +352,7 @@ mod tests {
     #[test]
     fn reflections_and_templates_require_approval_and_tenant_scope() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 12);
+        assert_eq!(store.user_version().expect("version"), 13);
 
         let r = store
             .save_agent_reflection(

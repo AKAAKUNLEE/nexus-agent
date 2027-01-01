@@ -69,3 +69,7 @@ M11 起 `doctor` 额外检查 `agent_cases`（案例总数与失败教训数）�
 `GET /api/cases` 与 `nexus-server cases` 查询目标级案例（澄清问题、显式假设、DAG 模式与教训）；
 模糊目标生成 `adaptive.clarify` 审计并注入显式假设，案例权重调整同样记录在 `agent_feedback`（`target_type="case"`）。
 
+M12 起 `doctor` 额外检查 `agent_plan_candidates`（候选总数与选中 coding 闭环数），期望 schema v13。
+`GET /api/candidates` 与 `nexus-server candidates` 查询多策略候选 DAG、评分与选择理由；
+研发类目标默认走五阶段闭环并写 `adaptive.coding_loop`，未决证据写 `adaptive.critique` 并触发有界复核返工。
+

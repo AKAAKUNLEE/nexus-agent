@@ -585,13 +585,14 @@ async function renderReliability() {
 }
 
 async function renderCognition() {
-  const [memories, skills, templates, reflections, feedback, cases] = await Promise.all([
+  const [memories, skills, templates, reflections, feedback, cases, candidates] = await Promise.all([
     api("/api/memories?q=&limit=50"),
     api("/api/skills"),
     api("/api/templates"),
     api("/api/reflections?limit=50"),
     api("/api/feedback?limit=50"),
     api("/api/cases?limit=50"),
+    api("/api/candidates?limit=50"),
   ]);
   const mRows = (memories.memories || []).map((m) => `<tr>
     <td><code>${esc(m.id)}</code></td><td>${esc(m.title)}</td>
@@ -627,6 +628,12 @@ async function renderCognition() {
     <td>${esc(c.lesson)}</td><td>${esc(c.scope)}</td>
     <td>${Number(c.score ?? 1).toFixed(2)}</td><td>${c.hits}</td><td>${ts(c.updated_ms)}</td>
   </tr>`).join("");
+  const candRows = (candidates.candidates || []).map((c) => `<tr>
+    <td><code>${esc(c.id)}</code></td><td><code>${esc(c.task_code)}</code></td><td>${c.round}</td>
+    <td>${esc(c.strategy)}</td><td>${Number(c.score ?? 0).toFixed(2)}</td>
+    <td>${c.selected ? statusTag("selected") : statusTag("pending")}</td>
+    <td>${esc((c.reasons || []).join("；"))}</td><td>${ts(c.created_ms)}</td>
+  </tr>`).join("");
   $("#tab-cognition").innerHTML = `
     <div class="panel"><h2>自适应运行与记忆检索</h2>
       <div class="row">
@@ -650,6 +657,7 @@ async function renderCognition() {
     <div class="panel"><h2>结构化自我反思（${reflections.count ?? 0}）</h2>${table(["Seq", "任务码", "轮次", "结论", "质量", "诊断", "教训", "时间"], rRows)}</div>
     <div class="panel"><h2>经验反馈账本（${feedback.count ?? 0}，按成败自动升降权重）</h2>${table(["Seq", "任务码", "轮次", "目标类型", "目标 ID", "结论", "Δ权重", "原因", "时间"], fRows)}</div>
     <div class="panel"><h2>案例推理账本（${cases.count ?? 0}，澄清假设与成败教训复用）</h2>${table(["ID", "目标", "结论", "显式假设", "教训", "作用域", "权重", "命中", "更新"], cRows)}</div>
+    <div class="panel"><h2>候选计划博弈账本（${candidates.count ?? 0}，多策略评分择优与研发闭环）</h2>${table(["ID", "任务码", "轮次", "策略", "评分", "选择", "理由", "时间"], candRows)}</div>
     <div class="panel"><h2>重规划账本</h2>
       <div class="row"><input id="rp-code" placeholder="基础任务码 adaptive-..." style="width:280px" /><button id="rp-query">查询</button></div>
       <div class="row"><pre id="rp-result" class="mini-pre"></pre></div>

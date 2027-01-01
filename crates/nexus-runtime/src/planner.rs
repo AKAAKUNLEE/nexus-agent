@@ -18,9 +18,9 @@ use nexus_store::{
     AgentPlanTemplate, AgentPlanTemplateInput, AgentReflection, AgentSkill, CASE_OUTCOME_FAILURE,
     CASE_OUTCOME_SUCCESS, CASE_SCOPE_TENANT, FEEDBACK_OUTCOME_FAILURE, FEEDBACK_OUTCOME_SUCCESS,
     FEEDBACK_TARGET_CASE, FEEDBACK_TARGET_MEMORY, FEEDBACK_TARGET_SKILL,
-    FEEDBACK_TARGET_TEMPLATE, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, REFLECTION_VERDICT_FAILURE,
-    REFLECTION_VERDICT_PARTIAL, REFLECTION_VERDICT_SUCCESS, Store, TEMPLATE_SCOPE_GLOBAL,
-    TEMPLATE_SCOPE_TENANT,
+    FEEDBACK_TARGET_TEMPLATE, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, PlanCandidateInput,
+    REFLECTION_VERDICT_FAILURE, REFLECTION_VERDICT_PARTIAL, REFLECTION_VERDICT_SUCCESS, Store,
+    TEMPLATE_SCOPE_GLOBAL, TEMPLATE_SCOPE_TENANT,
 };
 use serde_json::{Value, json};
 
@@ -57,6 +57,12 @@ pub struct AdaptiveOptions {
     pub reuse_cases: bool,
     /// 是否对模糊目标生成澄清问题与显式假设（M11）。
     pub clarify_goals: bool,
+    /// 是否生成多策略候选 DAG 并按案例/模板/目标匹配度择优（M12）。
+    pub tournament_plans: bool,
+    /// 是否对显式假设与交付证据做自批评并在有缺口时触发有界复核（M12）。
+    pub evidence_critique: bool,
+    /// 是否对研发类目标启用「需求→设计→编码→测试→验收」闭环候选（M12 Coding Agent）。
+    pub coding_loop: bool,
     /// 自动写入记忆的作用域：`global` / `tenant` / `task`。
     pub memory_scope: String,
     /// 可选的基础任务码（服务侧需预先登记租户归属时传入）。
@@ -83,6 +89,9 @@ impl Default for AdaptiveOptions {
             stall_early_stop: true,
             reuse_cases: true,
             clarify_goals: true,
+            tournament_plans: true,
+            evidence_critique: true,
+            coding_loop: true,
             memory_scope: "global".to_owned(),
             base_code: None,
             tenant_id: String::new(),
@@ -153,6 +162,14 @@ fn push_line(out: &mut String, max_chars: usize, line: &str) {
 pub struct DynamicPlanner {
     store: Option<Arc<Store>>,
     router: Option<Arc<Router>>,
+}
+
+/// 多候选计划择优结果（M12）。
+#[derive(Debug)]
+pub struct PlanChoice {
+    pub card: TaskCard,
+    pub candidates: Vec<PlanCandidateInput>,
+    pub strategy: String,
 }
 
 impl DynamicPlanner {
@@ -247,6 +264,169 @@ impl DynamicPlanner {
             constraints,
             approval_policy,
             context_refs,
+        }
+    }
+
+    /// 多候选计划博弈（M12）：生成模板/模型/完整/精简等候选 DAG，按目标性质、
+    /// 已审批模板权重与历史案例结构匹配度确定性打分择优；所有候选仍走协议校验。
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_plan(
+        &self,
+        goal: &str,
+        code: &str,
+        round: i64,
+        constraints: Constraints,
+        approval_policy: ApprovalPolicy,
+        diagnosis: Option<&RepairDiagnosis>,
+        hints: &PlanHints,
+        allow_llm: bool,
+        options: &AdaptiveOptions,
+    ) -> PlanChoice {
+        let context_refs = hints
+            .memories
+            .iter()
+            .map(|m| format!("memory:{}", m.id))
+            .chain(hints.skills.iter().map(|s| format!("skill:{}", s.name)))
+            .chain(hints.templates.iter().map(|t| format!("template:{}", t.id)))
+            .chain(hints.cases.iter().map(|c| format!("case:{}", c.id)))
+            .collect();
+        if !options.tournament_plans {
+            let card = self.plan(
+                goal,
+                code,
+                constraints,
+                approval_policy,
+                diagnosis,
+                hints,
+                allow_llm,
+            );
+            let strategy = if diagnosis.is_some() { "repair" } else { "baseline" };
+            let candidate = PlanCandidateInput {
+                id: format!("cand-{code}-r{round}-{strategy}"),
+                task_code: code.to_owned(),
+                round,
+                strategy: strategy.to_owned(),
+                dag: serde_json::to_value(&card.dag).unwrap_or(Value::Null),
+                score: 1.0,
+                reasons: vec!["单候选模式".to_owned()],
+                selected: true,
+                tenant_id: options.tenant_id.clone(),
+            };
+            return PlanChoice {
+                card,
+                candidates: vec![candidate],
+                strategy: strategy.to_owned(),
+            };
+        }
+
+        let mut specs: Vec<(&str, Vec<SubTask>)> = Vec::new();
+        if let Some(diag) = diagnosis {
+            specs.push(("repair", repair_dag(goal, diag, hints)));
+        } else {
+            if options.coding_loop && crate::coding::is_coding_goal(goal) {
+                specs.push(("coding", crate::coding::coding_dag(goal, hints)));
+            }
+            if let Some(dag) = template_dag(goal, hints) {
+                specs.push(("template", dag));
+            }
+            if allow_llm
+                && let Some(dag) = self.llm_plan(goal, code, constraints.privacy, hints)
+            {
+                specs.push(("llm", dag));
+            }
+            specs.push(("baseline", fresh_dag(goal, hints)));
+            specs.push(("lean", lean_dag(goal, hints)));
+        }
+
+        let recent_quality = self
+            .store
+            .as_ref()
+            .and_then(|s| {
+                s.list_agent_reflections(Some(options.base_code.as_deref().unwrap_or(code)), 2)
+                    .ok()
+            })
+            .and_then(|list| list.first().map(|r| r.quality));
+
+        let mut evaluated: Vec<(&str, Vec<SubTask>, f64, Vec<String>)> = Vec::new();
+        for (strategy, dag) in specs {
+            let probe = TaskCard {
+                protocol_version: PROTOCOL_VERSION.to_owned(),
+                code: code.to_owned(),
+                goal: goal.to_owned(),
+                dag: dag.clone(),
+                constraints: constraints.clone(),
+                approval_policy,
+                context_refs: Vec::new(),
+            };
+            if validate(&probe).is_err() {
+                continue;
+            }
+            let (score, reasons) = score_candidate(goal, hints, strategy, &dag, recent_quality);
+            evaluated.push((strategy, dag, score, reasons));
+        }
+        if evaluated.is_empty() {
+            let card = self.plan(
+                goal,
+                code,
+                constraints,
+                approval_policy,
+                diagnosis,
+                hints,
+                allow_llm,
+            );
+            let strategy = "baseline".to_owned();
+            let candidate = PlanCandidateInput {
+                id: format!("cand-{code}-r{round}-{strategy}"),
+                task_code: code.to_owned(),
+                round,
+                strategy: strategy.clone(),
+                dag: serde_json::to_value(&card.dag).unwrap_or(Value::Null),
+                score: 1.0,
+                reasons: vec!["候选择优回退启发式".to_owned()],
+                selected: true,
+                tenant_id: options.tenant_id.clone(),
+            };
+            return PlanChoice {
+                card,
+                candidates: vec![candidate],
+                strategy,
+            };
+        }
+
+        let mut best = 0usize;
+        for i in 1..evaluated.len() {
+            if evaluated[i].2 > evaluated[best].2 {
+                best = i;
+            }
+        }
+        let card = TaskCard {
+            protocol_version: PROTOCOL_VERSION.to_owned(),
+            code: code.to_owned(),
+            goal: goal.to_owned(),
+            dag: evaluated[best].1.clone(),
+            constraints,
+            approval_policy,
+            context_refs,
+        };
+        let candidates = evaluated
+            .iter()
+            .enumerate()
+            .map(|(i, (strategy, dag, score, reasons))| PlanCandidateInput {
+                id: format!("cand-{code}-r{round}-{strategy}"),
+                task_code: code.to_owned(),
+                round,
+                strategy: (*strategy).to_owned(),
+                dag: serde_json::to_value(dag).unwrap_or(Value::Null),
+                score: *score,
+                reasons: reasons.clone(),
+                selected: i == best,
+                tenant_id: options.tenant_id.clone(),
+            })
+            .collect();
+        PlanChoice {
+            card,
+            candidates,
+            strategy: evaluated[best].0.to_owned(),
         }
     }
 
@@ -441,6 +621,122 @@ fn fresh_dag(goal: &str, hints: &PlanHints) -> Vec<SubTask> {
     }
 }
 
+/// 精简候选 DAG：直接执行并评审，省去独立上下文收集（低风险目标更省步骤）。
+fn lean_dag(goal: &str, hints: &PlanHints) -> Vec<SubTask> {
+    let brief = hints.brief(500);
+    let hint_block = if brief.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n# 记忆与经验参考\n{brief}")
+    };
+    vec![
+        SubTask {
+            id: "deliver".to_owned(),
+            role: Role::Executor,
+            depends_on: vec![],
+            input: format!("直接执行并交付目标：{goal}{hint_block}"),
+            budget: Default::default(),
+        },
+        SubTask {
+            id: "review".to_owned(),
+            role: Role::Reviewer,
+            depends_on: vec!["deliver".to_owned()],
+            input: format!(
+                "复核交付是否满足目标：{goal}\n通过第一行输出 REVIEW:PASS 并简述证据，否则 REVIEW:REJECT 并列出返工要求。{hint_block}"
+            ),
+            budget: Default::default(),
+        },
+    ]
+}
+
+/// 确定性候选评分：目标性质、审批模板权重、历史案例结构匹配与复杂度成本。
+/// 分数只决定规划顺序，绝不绕过任何审批与权限门禁。
+fn score_candidate(
+    goal: &str,
+    hints: &PlanHints,
+    strategy: &str,
+    dag: &[SubTask],
+    recent_quality: Option<f64>,
+) -> (f64, Vec<String>) {
+    let mut score = 1.0;
+    let mut reasons = vec!["基线 1.00".to_owned()];
+    let read_only = is_read_only(goal);
+    let has_executor = dag.iter().any(|st| st.role == Role::Executor);
+    if strategy == "coding" {
+        // 研发闭环天然包含受控执行角色，不按「只读目标」惩罚；
+        // 独立测试验证阶段给予明确加成，保证研发类目标优先进入闭环。
+        score += 0.55;
+        reasons.push("研发闭环含独立测试验证阶段".to_owned());
+    } else if read_only {
+        if has_executor {
+            score -= 0.35;
+            reasons.push("只读目标包含执行角色".to_owned());
+        } else {
+            score += 0.20;
+            reasons.push("只读目标无副作用".to_owned());
+        }
+    } else if has_executor {
+        score += 0.20;
+        reasons.push("交付目标包含执行角色".to_owned());
+    } else {
+        score -= 0.30;
+        reasons.push("交付目标缺少执行角色".to_owned());
+    }
+    if strategy == "template"
+        && let Some(t) = hints.templates.first()
+    {
+        score += 0.20 * t.score;
+        reasons.push(format!("已审批模板权重 {:.2}", t.score));
+    }
+    if strategy == "lean" && !read_only {
+        score -= 0.10;
+        reasons.push("精简计划跳过独立上下文收集".to_owned());
+    }
+    let sig = role_signature(dag);
+    for c in &hints.cases {
+        if role_signature_from_value(&c.dag_pattern) == sig {
+            if c.outcome == CASE_OUTCOME_SUCCESS {
+                score += 0.45 * c.score;
+                reasons.push(format!("匹配成功案例 {} 结构", c.id));
+            } else {
+                score -= 0.30;
+                reasons.push(format!("匹配失败案例 {} 结构", c.id));
+            }
+            break;
+        }
+    }
+    if dag.len() > 3 {
+        score -= 0.08 * (dag.len() - 3) as f64;
+        reasons.push("多步骤复杂度成本".to_owned());
+    }
+    if let Some(q) = recent_quality
+        && q < 0.5
+        && dag.len() > 3
+    {
+        score -= 0.10;
+        reasons.push("上轮质量偏低，避免扩大步骤".to_owned());
+    }
+    ((score * 1000.0).round() / 1000.0, reasons)
+}
+
+fn role_signature(dag: &[SubTask]) -> Vec<String> {
+    dag.iter()
+        .map(|st| format!("{:?}", st.role).to_lowercase())
+        .collect()
+}
+
+fn role_signature_from_value(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.get("role").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// 自修复 DAG：按失败/评审原因生成有针对性的返工步骤。
 fn repair_dag(goal: &str, diag: &RepairDiagnosis, hints: &PlanHints) -> Vec<SubTask> {
     let brief = hints.brief(700);
@@ -463,7 +759,33 @@ fn repair_dag(goal: &str, diag: &RepairDiagnosis, hints: &PlanHints) -> Vec<SubT
             "\n注意：上一轮执行失败，必须换用修正后的策略，不要重复相同错误。"
         }
     );
-    if diag.trigger == "review" {
+    if diag.trigger == "critique" {
+        vec![
+            SubTask {
+                id: "verify_assumptions".to_owned(),
+                role: Role::Researcher,
+                depends_on: vec![],
+                input: format!("逐条核对显式假设与交付证据，补齐缺口。\n{context}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "revise_deliver".to_owned(),
+                role: Role::Executor,
+                depends_on: vec!["verify_assumptions".to_owned()],
+                input: format!("按证据核对结果修订交付并明确列出已验证的证据。\n{context}"),
+                budget: Default::default(),
+            },
+            SubTask {
+                id: "re_review".to_owned(),
+                role: Role::Reviewer,
+                depends_on: vec!["revise_deliver".to_owned()],
+                input: format!(
+                    "复核修订后的交付与证据链：{goal}\n通过第一行输出 REVIEW:PASS 并列出已验证证据，否则 REVIEW:REJECT 并说明剩余缺口。{hint_block}"
+                ),
+                budget: Default::default(),
+            },
+        ]
+    } else if diag.trigger == "review" {
         vec![
             SubTask {
                 id: "rework".to_owned(),

@@ -178,7 +178,7 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
 - **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
 - **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
-- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M11 起当前 12）。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M12 起当前 13）。
 
 ### 安全与可运维性（M4，schema v6）
 
@@ -294,3 +294,16 @@ CLI：`nexus-server feedback [--type T] [--target ID] [--tenant T] [--limit N]`�
 | `/api/cases` | GET | 查询目标级案例账本（`outcome`、`limit`；多租户按当前租户过滤） |
 
 CLI：`nexus-server cases [--outcome S] [--tenant T] [--limit N]`；MCP：`case_list`（工具面共 22 个）。`nexus-server doctor` 新增 `agent_cases` 检查（案例总数与失败教训数）。
+
+### Coding Agent 闭环与多候选计划博弈（M12，schema v13）
+
+- **Schema v13**：新增 `agent_plan_candidates`（`id`、`task_code`、`round`、`strategy`、`dag_json`、`score`、`reasons_json`、`selected`、`tenant_id`、`created_ms`），按任务/轮次/租户索引，幂等 upsert。
+- **研发闭环**：对编码、修复、重构、测试、构建、部署类目标默认生成五阶段 DAG（`requirements`→`design`→`implement`→`verify`→`review`），写 `adaptive.coding_loop` 审计记录阶段与独立验证阶段；可控底座不变（协议校验、计划审批、角色权限位、工具门禁、隐私链、租户隔离）。
+- **多候选择优**：`DynamicPlanner::select_plan` 生成 `coding`/`template`/`llm`/`baseline`/`lean`（修复时 `repair`）候选 DAG，结合目标性质、成功/失败案例结构匹配、已审批模板权重与复杂度确定性打分；落 `agent_plan_candidates` 并写 `adaptive.plan_select` 审计。
+- **假设-证据自批评**：终答前扫描交付文本中的未决标记（未验证、证据不足、测试失败、构建失败、`tests failed`、`build failed`、`review:reject` 等），写 `adaptive.critique` 审计；有缺口且仍有轮次预算时触发有界 `critique` 修复 DAG（复核假设→修正交付→复审）。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/candidates` | GET | 查询候选计划评估账本（`code`、`limit`；多租户按当前租户过滤） |
+
+CLI：`nexus-server candidates [--code TASK] [--tenant T] [--limit N]`；MCP：`candidate_list`（工具面共 23 个）。`nexus-server doctor` 新增 `agent_plan_candidates` 检查（候选总数与选中 coding 闭环数）。

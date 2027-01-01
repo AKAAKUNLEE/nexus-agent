@@ -479,6 +479,23 @@ impl Session {
                         .map_err(|e| e.to_string()),
                 )))
             }
+            "candidate_list" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_plan_candidates(
+                            str_param(&args, "task_code"),
+                            str_param(&args, "tenant_id"),
+                            limit,
+                        )
+                        .map(|candidates| json!({"count": candidates.len(), "candidates": candidates}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
             other => Some(Outgoing::Frame(error_response(
                 id,
                 -32602,
@@ -1317,6 +1334,19 @@ pub fn mcp_tool_specs() -> Vec<Value> {
                 "properties": {
                     "tenant_id": { "type": "string" },
                     "outcome": { "type": "string", "description": "success 或 failure" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        // --- M12 候选计划评估账本 ---
+        json!({
+            "name": "candidate_list",
+            "description": "查询多候选计划博弈账本（各策略候选 DAG、评分、选择理由与是否中标）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_code": { "type": "string" },
+                    "tenant_id": { "type": "string" },
                     "limit": { "type": "integer" }
                 }
             }

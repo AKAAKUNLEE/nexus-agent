@@ -143,3 +143,13 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 43 | CLI/MCP/HTTP 三接口面、管理后台案例表、`doctor` 案例检查、schema v12 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m11_http_case_ledger_tenant_isolation`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
 
 运维提示：`nexus-server cases [--outcome S]` 或 `GET /api/cases` 查看案例账本（澄清问题、显式假设、DAG 模式与失败教训）；`adaptive.clarify` 审计记录模糊目标的追问与默认假设，评审时可按假设核对交付。
+
+## M12 Coding Agent 闭环与多候选计划博弈（v0.13.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 44 | Schema v13：`agent_plan_candidates` 迁移幂等、候选批量落账、按任务/租户查询、最佳候选排序与租户隔离 | 通过 | `migrate.rs`、`agent_candidate_repo.rs::candidates_roundtrip_and_tenant_isolation`、`crates/nexus-store/tests/store.rs` |
+| 45 | 研发类目标选择五阶段闭环（`requirements/design/implement/verify/review`）；多策略候选按目标性质、案例结构与模板权重打分择优并落 `adaptive.plan_select`/`adaptive.coding_loop`；未决证据触发有界 `adaptive.critique` 修复 | 通过 | `coding.rs`、`critique.rs`、`planner.rs::select_plan`、`runtime.rs::run_adaptive`、`crates/nexus-runtime/tests/m12_coding_tournament.rs`（4 项） |
+| 46 | CLI/MCP/HTTP 三接口面、管理后台候选计划表、`doctor` 候选检查、schema v13 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m12_http_candidate_ledger_tenant_isolation`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
+
+运维提示：`nexus-server candidates [--code TASK]` 或 `GET /api/candidates` 查看每轮多策略候选 DAG、评分与选择理由；`adaptive.critique` 审计记录未决证据与自批评诊断，`adaptive.coding_loop` 记录研发闭环阶段与独立验证阶段。

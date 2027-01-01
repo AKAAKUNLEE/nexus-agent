@@ -15,8 +15,8 @@ use nexus_server::engine::EngineOptions;
 use nexus_server::serve::{ServeOptions, spawn};
 use nexus_store::{
     AgentCaseInput, AgentFeedbackInput, CASE_OUTCOME_SUCCESS, CASE_SCOPE_TENANT,
-    FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, MEMORY_SCOPE_TENANT, ROLE_MEMBER,
-    ROLE_OWNER, Store,
+    FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, MEMORY_SCOPE_TENANT, PlanCandidateInput,
+    ROLE_MEMBER, ROLE_OWNER, Store,
 };
 use serde_json::{Value, json};
 
@@ -381,5 +381,75 @@ fn m11_http_case_ledger_tenant_isolation() {
     );
     assert_eq!(filtered["count"], 0);
     let (status, _) = http(port, "GET", "/api/cases", None, None);
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn m12_http_candidate_ledger_tenant_isolation() {
+    let (_ws, db, port, _model) = setup("m12-http");
+    let owner_a = token_for(&db, "Acme", ROLE_OWNER);
+    let owner_b = token_for(&db, "Beta", ROLE_OWNER);
+    let store = Store::open(&db).unwrap();
+    let tenants = store.list_tenants().unwrap();
+    let id_a = tenants.iter().find(|t| t.name == "Acme").unwrap().id.clone();
+    let id_b = tenants.iter().find(|t| t.name == "Beta").unwrap().id.clone();
+    for (tenant_id, suffix) in [(&id_a, "a"), (&id_b, "b")] {
+        store
+            .save_plan_candidates(&[
+                PlanCandidateInput {
+                    id: format!("cand-{suffix}-coding"),
+                    task_code: format!("task-{suffix}"),
+                    round: 1,
+                    strategy: "coding".into(),
+                    dag: json!([{"id": "requirements"}]),
+                    score: 2.1,
+                    reasons: vec!["研发闭环含独立测试验证阶段".into()],
+                    selected: true,
+                    tenant_id: tenant_id.clone(),
+                },
+                PlanCandidateInput {
+                    id: format!("cand-{suffix}-lean"),
+                    task_code: format!("task-{suffix}"),
+                    round: 1,
+                    strategy: "lean".into(),
+                    dag: json!([{"id": "deliver"}]),
+                    score: 0.8,
+                    reasons: vec!["fewer steps".into()],
+                    selected: false,
+                    tenant_id: tenant_id.clone(),
+                },
+            ])
+            .unwrap();
+    }
+
+    let (status, list_a) = http(port, "GET", "/api/candidates?limit=50", Some(&owner_a), None);
+    assert_eq!(status, 200, "body={list_a}");
+    assert_eq!(list_a["count"], 2);
+    assert!(list_a["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "cand-a-coding" && c["selected"] == true));
+    let (_, list_b) = http(port, "GET", "/api/candidates?limit=50", Some(&owner_b), None);
+    assert_eq!(list_b["count"], 2);
+    assert!(list_b["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["tenant_id"] == id_b));
+    let (_, filtered) = http(
+        port,
+        "GET",
+        "/api/candidates?code=task-a",
+        Some(&owner_a),
+        None,
+    );
+    assert_eq!(filtered["count"], 2);
+    assert!(filtered["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["task_code"] == "task-a"));
+    let (status, _) = http(port, "GET", "/api/candidates", None, None);
     assert_eq!(status, 401);
 }

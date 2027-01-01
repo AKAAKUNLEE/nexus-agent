@@ -61,6 +61,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 12,
         sql: SCHEMA_V12,
     },
+    Migration {
+        version: 13,
+        sql: SCHEMA_V13,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -490,6 +494,25 @@ CREATE TABLE IF NOT EXISTS agent_cases (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_cases_scope ON agent_cases(scope, tenant_id, updated_ms);
 CREATE INDEX IF NOT EXISTS idx_agent_cases_outcome ON agent_cases(outcome, created_ms);
+"#;
+
+/// M12 候选计划博弈账本：每轮规划的多策略候选 DAG、确定性评分与选择理由留痕。
+/// 候选只影响规划择优，所有候选复用仍走协议校验、计划审批、角色权限位与工具门禁。
+const SCHEMA_V13: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_plan_candidates (
+    id           TEXT PRIMARY KEY,
+    task_code    TEXT NOT NULL,
+    round        INTEGER NOT NULL,
+    strategy     TEXT NOT NULL,
+    dag_json     TEXT NOT NULL,
+    score        REAL NOT NULL DEFAULT 0.0,
+    reasons_json TEXT NOT NULL DEFAULT '[]',
+    selected     INTEGER NOT NULL DEFAULT 0,
+    tenant_id    TEXT NOT NULL DEFAULT '',
+    created_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_plan_candidates_task ON agent_plan_candidates(task_code, round);
+CREATE INDEX IF NOT EXISTS idx_agent_plan_candidates_tenant ON agent_plan_candidates(tenant_id, created_ms);
 "#;
 
 /// 读取当前 schema 版本。

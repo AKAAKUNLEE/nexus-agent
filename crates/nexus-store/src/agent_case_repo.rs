@@ -252,7 +252,7 @@ mod tests {
     #[test]
     fn cases_match_by_similarity_and_tenant_scope() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 12);
+        assert_eq!(store.user_version().expect("version"), 13);
 
         let c = store
             .save_agent_case(case("c-1", "检查服务健康", CASE_SCOPE_TENANT, "t1"))

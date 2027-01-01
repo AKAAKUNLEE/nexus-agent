@@ -64,6 +64,7 @@ pub fn dispatch(args: &[String]) -> i32 {
         "template" => cmd_template(&parsed),
         "feedback" => cmd_feedback(&parsed),
         "cases" => cmd_cases(&parsed),
+        "candidates" => cmd_candidates(&parsed),
         other => {
             eprintln!("unknown command: {other}");
             usage();
@@ -932,6 +933,30 @@ fn cmd_cases(parsed: &Parsed) -> i32 {
     }
 }
 
+fn cmd_candidates(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let limit = parsed
+        .value("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    match store.list_plan_candidates(parsed.value("code"), parsed.value("tenant"), limit) {
+        Ok(candidates) => {
+            print_json(&json!({"count": candidates.len(), "candidates": candidates}));
+            0
+        }
+        Err(e) => {
+            eprintln!("candidates: {e}");
+            1
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
@@ -966,6 +991,7 @@ pub fn usage() {
          templates [--enabled-only] [--tenant T] / template enable|disable|delete ID\n  \
          feedback [--type T] [--target ID] [--tenant T] [--limit N]  print experience feedback ledger\n  \
          cases [--outcome S] [--tenant T] [--limit N]  print case reasoning ledger\n  \
+         candidates [--code TASK] [--tenant T] [--limit N]  print plan candidate tournament ledger\n  \
          --version | -h               print version / this help"
     );
 }

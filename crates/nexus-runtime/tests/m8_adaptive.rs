@@ -79,7 +79,7 @@ fn m8_review_rejection_triggers_replan_and_learning() {
     let options = AdaptiveOptions {
         max_replans: 2,
         max_review_rounds: 2,
-        allow_llm_plan: false,
+        allow_llm_plan: false, coding_loop: false,
         distill_skills: true,
         ..Default::default()
     };
@@ -126,7 +126,7 @@ fn m8_review_rejection_triggers_replan_and_learning() {
             Constraints::default(),
             ApprovalPolicy::Never,
             &AdaptiveOptions {
-                allow_llm_plan: false,
+                allow_llm_plan: false, coding_loop: false,
                 distill_skills: false,
                 ..Default::default()
             },
@@ -164,7 +164,7 @@ fn m8_failure_diagnosis_feeds_replan() {
     let rt = make_runtime(store.clone(), &server.url, &ws);
 
     let outcome = rt
-        .run_adaptive("构建部署清单", Constraints::default(), ApprovalPolicy::Never, &AdaptiveOptions { allow_llm_plan: false, ..Default::default() })
+        .run_adaptive("构建部署清单", Constraints::default(), ApprovalPolicy::Never, &AdaptiveOptions { allow_llm_plan: false, coding_loop: false, ..Default::default() })
         .expect("adaptive run");
     assert_eq!(outcome.status, ResultStatus::Done);
     assert_eq!(outcome.rounds, 2);
@@ -214,7 +214,7 @@ fn m8_llm_generated_dag_and_memory_injection() {
     });
     let rt = make_runtime(store.clone(), &server.url, &ws);
     let outcome = rt
-        .run_adaptive("部署配置检查", Constraints::default(), ApprovalPolicy::Never, &AdaptiveOptions::default())
+        .run_adaptive("部署配置检查", Constraints::default(), ApprovalPolicy::Never, &AdaptiveOptions { tournament_plans: false, coding_loop: false, ..Default::default() })
         .expect("adaptive run");
     assert_eq!(outcome.status, ResultStatus::Done);
     assert_eq!(outcome.rounds, 1);
@@ -260,7 +260,7 @@ fn m8_tool_failure_self_correction() {
     });
     let rt = make_runtime(store.clone(), &server.url, &ws);
     let outcome = rt
-        .run_adaptive("检查文件内容", Constraints::default(), ApprovalPolicy::Never, &AdaptiveOptions { allow_llm_plan: false, ..Default::default() })
+        .run_adaptive("检查文件内容", Constraints::default(), ApprovalPolicy::Never, &AdaptiveOptions { allow_llm_plan: false, coding_loop: false, ..Default::default() })
         .expect("adaptive run");
     assert_eq!(outcome.status, ResultStatus::Done);
     let corrections: Vec<_> = audit_entries(&store, &outcome.code)
@@ -296,7 +296,7 @@ fn m8_self_consistency_majority_vote() {
     });
     let rt = make_runtime(store.clone(), &server.url, &ws);
     let options = AdaptiveOptions {
-        allow_llm_plan: false,
+        allow_llm_plan: false, coding_loop: false,
         self_consistency: 3,
         ..Default::default()
     };

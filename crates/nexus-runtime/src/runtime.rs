@@ -21,7 +21,7 @@ use nexus_protocol::{
 };
 use nexus_store::{
     AgentCase, AgentExperienceInput, AgentFeedback, AgentMemory, AgentPlanTemplate,
-    AgentReflection, AgentReplan, AgentSkill, OUTCOME_FAILURE, Store,
+    AgentReflection, AgentReplan, AgentSkill, OUTCOME_FAILURE, PlanCandidate, Store,
 };
 use nexus_tools::ToolHost;
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ use crate::approval::{
 use crate::budget::BudgetLedger;
 use crate::clarify::{Clarification, analyze as clarify_goal, assumptions_brief};
 use crate::config::RuntimeConfig;
+use crate::critique::{AUDIT_EVIDENCE_CRITIQUE, check as critique_evidence};
 use crate::error::{Result, RuntimeError};
 use crate::executor::{RuntimeExecutor, TaskContext};
 use crate::planner::{
@@ -75,6 +76,10 @@ pub struct AdaptiveOutcome {
     pub clarifications: Vec<Clarification>,
     /// 本轮沉淀的目标案例（成功或失败均可，M11）。
     pub cases_distilled: Vec<AgentCase>,
+    /// 每轮多候选计划博弈的入选候选账本（M12）。
+    pub candidates: Vec<PlanCandidate>,
+    /// 假设-证据自批评检出的未决缺口（M12）。
+    pub critique_gaps: Vec<String>,
 }
 
 /// 运行结果：调度报告 + 任务级 RESULT-BLOCK + 计划审批决定。
@@ -191,6 +196,8 @@ impl Runtime {
         let mut feedback = Vec::new();
         let mut stalled_early = false;
         let mut cases_distilled = Vec::new();
+        let mut candidates = Vec::new();
+        let mut critique_gaps = Vec::new();
         let clarifications = if options.clarify_goals {
             clarify_goal(goal)
         } else {
@@ -222,17 +229,54 @@ impl Runtime {
                 format!("{base_code}-r{round}")
             };
             let hints = planner.hints(goal, options);
-            let mut card = planner.plan(
+            let choice = planner.select_plan(
                 goal,
                 &code,
+                round as i64,
                 constraints.clone(),
                 approval_policy,
                 diagnosis.as_ref(),
                 &hints,
                 options.allow_llm_plan && round == 1,
+                options,
+            );
+            let mut card = choice.card;
+            if let Ok(saved) = self.store.save_plan_candidates(&choice.candidates) {
+                candidates.extend(saved.into_iter().filter(|c| c.selected));
+            }
+            let _ = self.store.append_audit(
+                "adaptive.plan_select",
+                Some(&code),
+                None,
+                Some("planner"),
+                &json!({
+                    "round": round,
+                    "strategy": choice.strategy,
+                    "candidates": choice.candidates.iter().map(|c| json!({
+                        "strategy": c.strategy, "score": c.score,
+                        "selected": c.selected, "reasons": c.reasons,
+                        "steps": c.dag.as_array().map(|a| a.len()).unwrap_or(0),
+                    })).collect::<Vec<_>>(),
+                }),
             );
             card.constraints = constraints.clone();
             card.approval_policy = approval_policy;
+            if options.coding_loop && crate::coding::is_coding_goal(goal) {
+                let _ = self.store.append_audit(
+                    "adaptive.coding_loop",
+                    Some(&code),
+                    None,
+                    Some("planner"),
+                    &json!({
+                        "round": round,
+                        "strategy": choice.strategy,
+                        "phases": card.dag.iter().map(|st| json!({
+                            "id": st.id, "role": st.role
+                        })).collect::<Vec<_>>(),
+                        "verification": crate::coding::has_verification_phase(&card.dag),
+                    }),
+                );
+            }
             let brief = format!("{assumption_text}{}", hints.brief(1200));
             let mut diagnosis_text = diagnosis
                 .as_ref()
@@ -257,6 +301,7 @@ impl Runtime {
                 &json!({
                     "goal": goal,
                     "round": round,
+                    "strategy": choice.strategy,
                     "trigger": diagnosis.as_ref().map(|d| d.trigger.as_str()).unwrap_or("goal"),
                     "reason": diagnosis.as_ref().map(|d| d.reason.as_str()).unwrap_or(""),
                     "dag": card.dag.iter().map(|st| json!({
@@ -391,7 +436,43 @@ impl Runtime {
                     stalled_early,
                     clarifications,
                     cases_distilled,
+                    candidates: candidates.clone(),
+                    critique_gaps: critique_gaps.clone(),
                 });
+            }
+
+            // 假设-证据自批评（M12）：交付文本出现未决标记或显式假设缺少证据覆盖时，
+            // 触发一次有界复核；仍受总轮次上限与完整审批门禁约束。
+            if options.evidence_critique && round_success {
+                let critique = critique_evidence(&self.store, &code, &clarifications);
+                let _ = self.store.append_audit(
+                    AUDIT_EVIDENCE_CRITIQUE,
+                    Some(&code),
+                    None,
+                    Some("runtime"),
+                    &json!({
+                        "round": round,
+                        "verdict": critique.verdict,
+                        "gaps": critique.gaps,
+                        "checked_assumptions": critique.checked_assumptions,
+                    }),
+                );
+                if critique.verdict == "gap" && round < total_rounds {
+                    critique_gaps.extend(critique.gaps.clone());
+                    let reason = critique.gaps.join("; ");
+                    self.save_failure_experience(goal, &code, "critique", &reason);
+                    diagnosis = Some(RepairDiagnosis {
+                        trigger: "critique".to_owned(),
+                        round: round as i64,
+                        reason: reason.clone(),
+                        failed_subtasks: vec!["evidence".to_owned()],
+                    });
+                    let plan = serde_json::to_value(&card).unwrap_or(Value::Null);
+                    replans.push(self.store.save_agent_replan(
+                        &base_code, round as i64, "critique", &reason, &plan,
+                    )?);
+                    continue;
+                }
             }
 
             if run_status == ResultStatus::Done {
@@ -443,6 +524,8 @@ impl Runtime {
                             stalled_early,
                             clarifications,
                             cases_distilled,
+                            candidates: candidates.clone(),
+                            critique_gaps: critique_gaps.clone(),
                         });
                     }
                     Some(rejection) if review_rounds < options.max_review_rounds => {
@@ -487,6 +570,8 @@ impl Runtime {
                             stalled_early,
                             clarifications,
                             cases_distilled,
+                            candidates: candidates.clone(),
+                            critique_gaps: critique_gaps.clone(),
                         });
                     }
                 }
@@ -535,6 +620,8 @@ impl Runtime {
             stalled_early,
             clarifications,
             cases_distilled,
+            candidates: candidates.clone(),
+            critique_gaps: critique_gaps.clone(),
         })
     }
 

@@ -6,6 +6,7 @@
 //! - 任务卡/子任务直接复用 `nexus-protocol` 类型，serde_json 落库。
 
 mod admin_audit_repo;
+mod agent_candidate_repo;
 mod agent_case_repo;
 mod agent_cognition_repo;
 mod agent_feedback_repo;
@@ -26,6 +27,7 @@ mod task_repo;
 mod tenant_repo;
 
 pub use admin_audit_repo::AdminAuditEntry;
+pub use agent_candidate_repo::{PlanCandidate, PlanCandidateInput};
 pub use agent_case_repo::{
     AgentCase, AgentCaseInput, CASE_OUTCOME_FAILURE, CASE_OUTCOME_SUCCESS, CASE_SCOPE_GLOBAL,
     CASE_SCOPE_TENANT,

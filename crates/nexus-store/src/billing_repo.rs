@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn quota_defaults_overrides_and_idempotent_ledger() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.user_version().unwrap(), 12);
+        assert_eq!(store.user_version().unwrap(), 13);
         assert_eq!(default_quota(PLAN_FREE).max_tasks_per_day, 20);
         assert_eq!(default_quota(PLAN_PRO).max_tasks_per_day, 200);
         assert_eq!(default_quota(PLAN_ENTERPRISE).max_tasks_per_day, -1);

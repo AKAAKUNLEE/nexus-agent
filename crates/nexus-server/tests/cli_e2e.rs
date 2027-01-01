@@ -433,3 +433,34 @@ fn version_flag_prints_version() {
     // 与协议层常量同源（避免两处漂移）。
     assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "{stdout}");
 }
+
+#[test]
+fn candidates_command_prints_plan_candidate_ledger() {
+    let ws = TempWorkspace::new("cli-candidates");
+    let db = ws.root.join("nexus.db");
+    {
+        let store = nexus_store::Store::open(&db).unwrap();
+        store
+            .save_plan_candidates(&[nexus_store::PlanCandidateInput {
+                id: "cand-cli-1".into(),
+                task_code: "T-CLI".into(),
+                round: 1,
+                strategy: "coding".into(),
+                dag: serde_json::json!([{"id": "requirements"}]),
+                score: 2.0,
+                reasons: vec!["研发闭环含独立测试验证阶段".into()],
+                selected: true,
+                tenant_id: String::new(),
+            }])
+            .unwrap();
+    }
+    let out = kernel()
+        .args(["candidates", "--db", db.to_str().unwrap(), "--code", "T-CLI"])
+        .output()
+        .expect("spawn candidates");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let value = json_of(&out);
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["candidates"][0]["id"], "cand-cli-1");
+    assert_eq!(value["candidates"][0]["selected"], true);
+}
