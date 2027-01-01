@@ -56,6 +56,16 @@ const VALUE_FLAGS: &[&str] = &[
     "code",
     "actor",
     "reason",
+    "tenant",
+    "name",
+    "token",
+    "role",
+    "path",
+    "status",
+    "sessions-per-day",
+    "tokens-per-day",
+    "cost-per-day",
+    "output",
 ];
 const BOOL_FLAGS: &[&str] = &[
     "yes",
@@ -66,6 +76,7 @@ const BOOL_FLAGS: &[&str] = &[
     "no-open",
     "approve",
     "deny",
+    "multi-tenant",
 ];
 const DEFAULT_LIMIT: i64 = 200;
 const MAX_LIMIT: i64 = 2_000;
@@ -146,6 +157,7 @@ pub fn dispatch(args: &[String]) -> i32 {
         }
         Some("run") => cmd_run(&args[1..]),
         Some("mcp") => cmd_mcp(&args[1..]),
+        Some("ide") => cmd_ide(&args[1..]),
         Some("serve") => cmd_serve(&args[1..], false),
         Some("desktop") => cmd_serve(&args[1..], true),
         Some("sessions") => cmd_sessions(&args[1..]),
@@ -158,6 +170,8 @@ pub fn dispatch(args: &[String]) -> i32 {
         Some("approvals") => cmd_approvals(&args[1..]),
         Some("tools") => cmd_tools(),
         Some("doctor") => cmd_doctor(&args[1..]),
+        Some("tenant") | Some("token") | Some("quota") | Some("backup") | Some("restore")
+        | Some("compliance") => cmd_governance(args),
         Some("repl") | Some("chat") | None => cmd_repl(args),
         Some(other) => {
             eprintln!("unknown command: {other}");
@@ -759,6 +773,30 @@ fn cmd_mcp(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_ide(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let wb = match open_workbench(&parsed) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("engine init failed: {e}");
+            return 2;
+        }
+    };
+    match crate::ide::serve(wb) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("ide bridge failed: {e}");
+            1
+        }
+    }
+}
+
 fn cmd_serve(args: &[String], desktop: bool) -> i32 {
     let parsed = match parse(args) {
         Ok(p) => p,
@@ -777,6 +815,7 @@ fn cmd_serve(args: &[String], desktop: bool) -> i32 {
     let mut opts = crate::web::WebOptions {
         desktop,
         open_browser: !parsed.has("no-open"),
+        multi_tenant: parsed.has("multi-tenant"),
         ..Default::default()
     };
     if let Some(host) = parsed.value("host") {
@@ -790,6 +829,17 @@ fn cmd_serve(args: &[String], desktop: bool) -> i32 {
                 return 2;
             }
         }
+    }
+    if !opts.multi_tenant
+        && opts.host != "127.0.0.1"
+        && opts.host != "localhost"
+        && opts.host != "::1"
+    {
+        eprintln!(
+            "refuse to expose unauthenticated workbench on {}; use --multi-tenant",
+            opts.host
+        );
+        return 2;
     }
     match crate::web::serve(wb, &opts) {
         Ok(()) => 0,
@@ -910,15 +960,217 @@ fn cmd_decide(args: &[String], approved: bool) -> i32 {
     }
 }
 
+fn governance_audit(
+    store: &nexus_store::Store,
+    kind: &str,
+    payload: &Value,
+) {
+    let _ = store.append_audit(kind, None, Some("cli:admin"), payload);
+}
+
+fn cmd_governance(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let cmd = parsed.positionals.first().map(String::as_str).unwrap_or("");
+    let action = parsed.positionals.get(1).map(String::as_str).unwrap_or("");
+    let store = match open_store(&parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match governance_exec(&parsed, &store) {
+        Ok(Some(v)) => {
+            print_json(&v);
+            0
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            eprintln!("{cmd} {action}: {e}");
+            1
+        }
+    }
+}
+
+fn governance_exec(
+    parsed: &Parsed,
+    store: &nexus_store::Store,
+) -> Result<Option<Value>, String> {
+    let cmd = parsed.positionals.first().map(String::as_str).unwrap_or("");
+    let action = parsed.positionals.get(1).map(String::as_str).unwrap_or("");
+    let result: Result<Value, String> = match (cmd, action) {
+        ("tenant", "create") => {
+            let id = parsed.value("tenant").unwrap_or("");
+            let name = parsed.value("name").unwrap_or(id);
+            if id.is_empty() {
+                Err("tenant create requires --tenant ID".to_owned())
+            } else {
+                store
+                    .create_tenant(id, name)
+                    .map_err(|e| e.to_string())
+                    .map(|()| {
+                        governance_audit(store, "governance_tenant_create", &json!({"id": id, "name": name}));
+                        json!({"created": true, "id": id, "name": name})
+                    })
+            }
+        }
+        ("tenant", "list") => store
+            .list_tenants()
+            .map(|v| serde_json::to_value(v).unwrap())
+            .map_err(|e| e.to_string()),
+        ("tenant", "status") => {
+            let id = parsed.value("tenant").unwrap_or("");
+            let status = parsed.value("status").unwrap_or("");
+            if status != nexus_store::TENANT_ACTIVE && status != nexus_store::TENANT_SUSPENDED {
+                Err("tenant status requires --status active|suspended".to_owned())
+            } else {
+                store
+                    .set_tenant_status(id, status)
+                    .map_err(|e| e.to_string())
+                    .and_then(|ok| {
+                        if ok {
+                            governance_audit(store, "governance_tenant_status", &json!({"id": id, "status": status}));
+                            Ok(json!({"id": id, "status": status}))
+                        } else {
+                            Err(format!("tenant not found: {id}"))
+                        }
+                    })
+            }
+        }
+        ("token", "issue") => {
+            let tid = parsed.value("tenant").unwrap_or("");
+            let role = parsed.value("role").unwrap_or(nexus_store::ROLE_MEMBER);
+            store
+                .issue_token(tid, role)
+                .map_err(|e| e.to_string())
+                .map(|(id, secret)| {
+                    governance_audit(store, "governance_token_issue", &json!({"id": id, "tenant_id": tid, "role": role}));
+                    json!({"id": id, "tenant_id": tid, "role": role, "token": secret})
+                })
+        }
+        ("token", "revoke") => {
+            let id = parsed.value("token").unwrap_or("");
+            store
+                .revoke_token(id)
+                .map_err(|e| e.to_string())
+                .and_then(|ok| {
+                    if ok {
+                        governance_audit(store, "governance_token_revoke", &json!({"id": id}));
+                        Ok(json!({"id": id, "revoked": true}))
+                    } else {
+                        Err(format!("token not found or already revoked: {id}"))
+                    }
+                })
+        }
+        ("quota", "get") => {
+            let tid = parsed.value("tenant").unwrap_or("local");
+            match (store.get_quota(tid), store.usage_today(tid)) {
+                (Ok(q), Ok(u)) => Ok(json!({"quota": q, "usage_today": u})),
+                (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
+            }
+        }
+        ("quota", "set") => {
+            let tid = parsed.value("tenant").unwrap_or("local");
+            let cur = store.get_quota(tid).map_err(|e| e.to_string())?;
+            let parse_i64 = |key: &str, default: i64| -> Result<i64, String> {
+                match parsed.value(key) {
+                    Some(v) => v.parse::<i64>().map_err(|_| format!("invalid --{key}: {v}")),
+                    None => Ok(default),
+                }
+            };
+            let sessions = parse_i64("sessions-per-day", cur.max_sessions_per_day)?;
+            let tokens = parse_i64("tokens-per-day", cur.max_tokens_per_day)?;
+            let cost = parse_i64("cost-per-day", cur.max_cost_micros_per_day)?;
+            store
+                .set_quota(tid, sessions, tokens, cost)
+                .map_err(|e| e.to_string())
+                .and_then(|()| {
+                    governance_audit(store, "governance_quota_set", &json!({
+                        "tenant_id": tid, "max_sessions_per_day": sessions,
+                        "max_tokens_per_day": tokens, "max_cost_micros_per_day": cost,
+                    }));
+                    store.get_quota(tid).map(|q| serde_json::to_value(q).unwrap()).map_err(|e| e.to_string())
+                })
+        }
+        ("backup", "create") => {
+            let path = parsed
+                .value("path")
+                .map(PathBuf::from)
+                .ok_or_else(|| "backup create requires --path FILE".to_owned())?;
+            let tid = parsed.value("tenant").unwrap_or("local");
+            store
+                .backup_to(&path, tid)
+                .map_err(|e| e.to_string())
+                .map(|row| {
+                    governance_audit(store, "governance_backup", &serde_json::to_value(&row).unwrap());
+                    serde_json::to_value(row).unwrap()
+                })
+        }
+        ("backup", "list") => store
+            .list_backups(None, parsed.limit().unwrap_or(50))
+            .map(|v| serde_json::to_value(v).unwrap())
+            .map_err(|e| e.to_string()),
+        ("restore", "") => {
+            let path = parsed
+                .value("path")
+                .map(PathBuf::from)
+                .ok_or_else(|| "restore requires --path FILE".to_owned())?;
+            store
+                .restore_from(&path)
+                .map_err(|e| e.to_string())
+                .map(|()| json!({"restored": true, "path": path.to_string_lossy()}))
+        }
+        ("compliance", "") => {
+            let rows = store.query_audit(None, None, 50_000).map_err(|e| e.to_string())?;
+            let mut csv = String::from("seq,ts_ms,kind,session_id,actor,payload_json\n");
+            for e in &rows {
+                let cell = |s: &str| {
+                    if s.contains([',', '"', '\n', '\r']) {
+                        format!("\"{}\"", s.replace('"', "\"\""))
+                    } else {
+                        s.to_owned()
+                    }
+                };
+                csv.push_str(&[
+                    e.seq.to_string(),
+                    e.ts_ms.to_string(),
+                    cell(&e.kind),
+                    cell(e.session_id.as_deref().unwrap_or("")),
+                    cell(e.actor.as_deref().unwrap_or("")),
+                    cell(&e.payload.to_string()),
+                ]
+                .join(","));
+                csv.push('\n');
+            }
+            if let Some(out) = parsed.value("output") {
+                std::fs::write(out, &csv).map_err(|e| format!("write {out}: {e}"))?;
+                Ok(json!({"exported": rows.len(), "path": out}))
+            } else {
+                print!("{csv}");
+                return Ok(None);
+            }
+        }
+        _ => Err(format!("unknown governance command: {cmd} {action}")),
+    };
+    result.map(Some)
+}
+
 pub fn usage() {
     eprintln!(
-        "NexusAgent {} — Claude Code 式终端自主循环内核 + WorkBuddy 式多形态工作台\n\n\
+        "NexusAgent {} — Claude Code 式终端自主循环内核 + 多形态工作台 + IDE 原生桥与企业级治理\n\n\
          usage: nexus-server <command> [options]\n\n\
          commands:\n  \
          (default) / repl               交互式终端（/exit /clear /compact /help）\n  \
          run --goal TEXT               单次自主循环（流式事件 + 验证证据）\n  \
          mcp                           stdio MCP Server（JSON-RPC 2.0）\n  \
-         serve [--host H] [--port N]   本地 Web 任务工作台\n  \
+         ide                           TRAE/IDE 原生 stdio 桥（nexus-ide/1）\n  \
+         serve [--host H] [--port N]   本地/云端 Web 任务工作台\n  \
          desktop [--port N]            桌面壳（浏览器 App 模式）\n  \
          sessions [--session ID]       任务工作台会话列表 / 状态\n  \
          cancel --session ID           请求取消会话\n  \
@@ -929,6 +1181,12 @@ pub fn usage() {
          clear --session ID            清空会话记录\n  \
          approvals                     列出待决审批\n  \
          tools                         列出内置工具\n  \
+         tenant create|list|status     企业级租户治理\n  \
+         token issue|revoke            API 令牌签发/吊销\n  \
+         quota get|set                 日配额与用量查询\n  \
+         backup create|list            在线 SQLite 备份\n  \
+         restore --path FILE           在线恢复（需审计）\n  \
+         compliance [--output FILE]    合规审计 CSV 导出\n  \
          doctor                        配置与 provider 诊断\n\n\
          common options:\n  \
          --workspace DIR --db PATH --config PATH --model NAME\n  \
@@ -936,7 +1194,8 @@ pub fn usage() {
          --gate tty|auto|deny|channel --yes --verify \"CMD ARGS\" --verify-timeout SECS\n  \
          --shell-allow \"cargo,python,git\" --max-tool-rounds N --approval-timeout SECS\n  \
          --budget-tokens N --budget-cost-micros N --session ID --resume --json\n  \
-         --no-open (serve/desktop) --code CODE --actor NAME --reason TEXT",
+         --no-open --multi-tenant (serve/desktop) --code CODE --actor NAME --reason TEXT\n  \
+         --tenant ID --token ID --role ROLE --path FILE --status active|suspended",
         crate::VERSION
     );
 }

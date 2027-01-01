@@ -1,6 +1,7 @@
-//! 基于 `PRAGMA user_version` 的迁移执行器（阶段二：工作台会话 schema v2）。
+//! 基于 `PRAGMA user_version` 的迁移执行器（阶段三：企业级治理 schema v3）。
 //!
-//! v1 四张最小内核表保持不变；v2 仅追加 `sessions` 工作台会话表。
+//! v1 最小内核四表、v2 工作台 `sessions` 表保持不变；
+//! v3 追加租户/令牌/配额/日用量/备份表，并给 `sessions` 增加 `tenant_id` 列。
 //! 所有建表 `IF NOT EXISTS` 保证幂等；`user_version` 在事务提交后回写。
 
 use rusqlite::Connection;
@@ -20,6 +21,10 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: SCHEMA_V2,
+    },
+    Migration {
+        version: 3,
+        sql: SCHEMA_V3,
     },
 ];
 
@@ -78,6 +83,50 @@ CREATE TABLE IF NOT EXISTS sessions (
     summary          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_ms DESC);
+"#;
+
+const SCHEMA_V3: &str = r#"
+ALTER TABLE sessions ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'local';
+CREATE INDEX IF NOT EXISTS idx_sessions_tenant ON sessions(tenant_id, created_ms DESC);
+CREATE TABLE IF NOT EXISTS tenants (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active',
+    created_ms  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id           TEXT PRIMARY KEY,
+    token_hash   TEXT NOT NULL UNIQUE,
+    tenant_id    TEXT NOT NULL,
+    role         TEXT NOT NULL DEFAULT 'member',
+    created_ms   INTEGER NOT NULL,
+    last_used_ms INTEGER,
+    revoked_ms   INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tokens_tenant ON api_tokens(tenant_id);
+CREATE TABLE IF NOT EXISTS quotas (
+    tenant_id             TEXT PRIMARY KEY,
+    max_sessions_per_day  INTEGER NOT NULL DEFAULT 100,
+    max_tokens_per_day    INTEGER NOT NULL DEFAULT 1000000,
+    max_cost_micros_per_day INTEGER NOT NULL DEFAULT 100000000
+);
+CREATE TABLE IF NOT EXISTS usage_daily (
+    tenant_id   TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    sessions    INTEGER NOT NULL DEFAULT 0,
+    tokens_in   INTEGER NOT NULL DEFAULT 0,
+    tokens_out  INTEGER NOT NULL DEFAULT 0,
+    cost_micros INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(tenant_id, day)
+);
+CREATE TABLE IF NOT EXISTS backups (
+    id          TEXT PRIMARY KEY,
+    tenant_id   TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    sha256      TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL
+);
 "#;
 
 /// 读取当前 schema 版本。

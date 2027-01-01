@@ -85,7 +85,7 @@ def default_body(tag: str, assets: list[Path]) -> str:
         ["git", "log", "--oneline", "--no-decorate", rev], cwd=REPO, text=True
     ).strip()
     lines = [
-        f"NexusAgent {tag} — Claude Code 式终端自主循环内核 + WorkBuddy 式多形态任务工作台（三阶段重建·阶段二）。",
+        f"NexusAgent {tag} — Claude Code 式终端自主循环内核 + 多形态工作台 + TRAE IDE 原生桥与企业级治理（三阶段重建·阶段三）。",
         "",
         "## 本版本变更",
         commits or "（无提交记录）",
@@ -98,7 +98,8 @@ def default_body(tag: str, assets: list[Path]) -> str:
         "## 安装与校验",
         "便携版解压即用（NexusAgent.cmd）；安装版双击运行，默认安装到 %LOCALAPPDATA%\\NexusAgent；"
         "独立内核提供交互式终端、单次自主循环（run --goal ...）、stdio MCP Server（mcp）、"
-        "本地 Web 任务工作台（serve）与桌面壳（desktop），四形态共用同一终端循环内核。",
+        "TRAE/VS Code 原生桥（ide）、本地/云端 Web 工作台（serve --multi-tenant）与桌面壳（desktop），"
+        "全部形态共用同一终端循环内核；附带企业租户/令牌/配额/在线备份与合规审计能力。",
         "下载后请用 `SHA256SUMS.txt` 校验文件完整性。",
         "",
         "阶段交付范围、验收标准与依赖关系见 [README.md](README.md)。",

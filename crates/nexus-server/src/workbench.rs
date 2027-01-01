@@ -29,9 +29,11 @@ pub struct StartRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub verify_command: Vec<String>,
-    /// 来源形态：cli / mcp / web / desktop，仅用于工作台展示与审计。
+    /// 来源形态：cli / mcp / web / desktop / ide / cloud，仅用于工作台展示与审计。
     #[serde(default = "default_source")]
     pub source: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -49,6 +51,7 @@ impl StartRequest {
             session_id: None,
             verify_command: Vec::new(),
             source: source.into(),
+            tenant_id: None,
             model: None,
             resume: false,
         }
@@ -100,9 +103,10 @@ impl Workbench {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             active.insert(session_id.clone(), Arc::clone(&cancel));
         }
+        let tenant = req.tenant_id.as_deref().unwrap_or("local");
         self.engine
             .store
-            .upsert_session(&session_id, &goal, &req.source, None)
+            .upsert_session_for_tenant(&session_id, &goal, &req.source, tenant, None)
             .map_err(|e| format!("create session: {e}"))?;
 
         let loop_options = LoopOptions {
@@ -129,15 +133,26 @@ impl Workbench {
                         .loop_kernel
                         .run_with_cancel(&loop_options, Some(&cancel_thread))
                 }));
-                let (status, summary) = match result {
+                let (status, summary, usage) = match result {
                     Ok(Ok(outcome)) => (
                         outcome.status.as_str().to_owned(),
                         outcome.summary.clone(),
+                        Some(outcome.evidence.usage),
                     ),
-                    Ok(Err(e)) => (SESSION_FAILED.to_owned(), format!("kernel error: {e}")),
-                    Err(_) => (SESSION_FAILED.to_owned(), "kernel panicked".to_owned()),
+                    Ok(Err(e)) => (SESSION_FAILED.to_owned(), format!("kernel error: {e}"), None),
+                    Err(_) => (SESSION_FAILED.to_owned(), "kernel panicked".to_owned(), None),
                 };
                 let _ = store.finish_session(&sid, &status, &summary);
+                if let (Some(usage), Ok(Some(row))) = (usage, store.get_session(&sid))
+                    && row.tenant_id != "local"
+                {
+                    let _ = store.charge_usage(
+                        &row.tenant_id,
+                        usage.tokens_in as i64,
+                        usage.tokens_out as i64,
+                        usage.cost_micros as i64,
+                    );
+                }
             });
         if let Err(e) = spawned {
             let mut active = self.active.lock().unwrap_or_else(|x| x.into_inner());
@@ -153,22 +168,47 @@ impl Workbench {
     }
 
     pub fn get(&self, session_id: &str) -> Result<SessionRow, String> {
+        self.get_for_tenant(session_id, None)
+    }
+
+    pub fn get_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<SessionRow, String> {
         self.engine
             .store
-            .get_session(session_id)
+            .get_session_for_tenant(session_id, tenant_id)
             .map_err(|e| format!("get session: {e}"))?
             .ok_or_else(|| format!("session not found: {session_id}"))
     }
 
     pub fn list(&self, limit: i64) -> Result<Vec<SessionRow>, String> {
+        self.list_for_tenant(None, limit)
+    }
+
+    pub fn list_for_tenant(
+        &self,
+        tenant_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<SessionRow>, String> {
         self.engine
             .store
-            .list_sessions(limit)
+            .list_sessions_for_tenant(tenant_id, limit)
             .map_err(|e| format!("list sessions: {e}"))
     }
 
     /// 请求取消：同步置位内存原子标志并落盘，等待工作线程收口为 `cancelled`。
     pub fn cancel(&self, session_id: &str) -> Result<SessionRow, String> {
+        self.cancel_for_tenant(session_id, None)
+    }
+
+    pub fn cancel_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<SessionRow, String> {
+        self.get_for_tenant(session_id, tenant_id)?;
         let exists = self
             .engine
             .store
@@ -182,7 +222,7 @@ impl Workbench {
             flag.store(true, Ordering::Relaxed);
         } else {
             // 非活跃会话直接结清，避免残留 running 状态。
-            let row = self.get(session_id)?;
+            let row = self.get_for_tenant(session_id, tenant_id)?;
             if row.status == "running" {
                 self.engine
                     .store
@@ -190,12 +230,21 @@ impl Workbench {
                     .map_err(|e| format!("finish cancelled session: {e}"))?;
             }
         }
-        self.get(session_id)
+        self.get_for_tenant(session_id, tenant_id)
     }
 
     /// 会话事件流（从只追加审计的 `loop_event` 还原，与 CLI `--json` 同源）。
     pub fn events(&self, session_id: &str, limit: i64) -> Result<Vec<Value>, String> {
-        let entries = self.audit(session_id, limit)?;
+        self.events_for_tenant(session_id, None, limit)
+    }
+
+    pub fn events_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Value>, String> {
+        let entries = self.audit_for_tenant(session_id, tenant_id, limit)?;
         Ok(entries
             .into_iter()
             .filter(|e| e.kind == "loop_event")
@@ -205,6 +254,16 @@ impl Workbench {
 
     /// 会话完整审计视图。
     pub fn audit(&self, session_id: &str, limit: i64) -> Result<Vec<AuditEntry>, String> {
+        self.audit_for_tenant(session_id, None, limit)
+    }
+
+    pub fn audit_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<AuditEntry>, String> {
+        self.get_for_tenant(session_id, tenant_id)?;
         self.engine
             .store
             .query_audit(Some(session_id), None, limit)
@@ -212,6 +271,15 @@ impl Workbench {
     }
 
     pub fn transcript(&self, session_id: &str) -> Result<Vec<TranscriptEntry>, String> {
+        self.transcript_for_tenant(session_id, None)
+    }
+
+    pub fn transcript_for_tenant(
+        &self,
+        session_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<TranscriptEntry>, String> {
+        self.get_for_tenant(session_id, tenant_id)?;
         self.engine
             .store
             .query_transcripts(session_id, 0)
@@ -219,14 +287,49 @@ impl Workbench {
     }
 
     pub fn pending_approvals(&self) -> Result<Vec<nexus_store::ApprovalRow>, String> {
-        self.engine
+        self.pending_approvals_for_tenant(None)
+    }
+
+    /// 租户隔离的待决审批：仅返回属于该租户会话的审批。
+    pub fn pending_approvals_for_tenant(
+        &self,
+        tenant_id: Option<&str>,
+    ) -> Result<Vec<nexus_store::ApprovalRow>, String> {
+        let rows = self
+            .engine
             .store
             .list_pending_approvals()
-            .map_err(|e| format!("list pending approvals: {e}"))
+            .map_err(|e| format!("list pending approvals: {e}"))?;
+        let Some(tenant) = tenant_id else { return Ok(rows) };
+        let sessions = self
+            .engine
+            .store
+            .list_sessions_for_tenant(Some(tenant), 1000)
+            .map_err(|e| format!("list tenant sessions: {e}"))?;
+        let allowed: std::collections::HashSet<String> =
+            sessions.into_iter().map(|s| s.id).collect();
+        Ok(rows
+            .into_iter()
+            .filter(|r| allowed.contains(&r.session_id))
+            .collect())
     }
 
     /// 跨形态审批决定：优先唤醒 `ChannelGate` 等待线程，超时或掉线时回退落库结清。
     pub fn decide_approval(&self, req: &ApprovalDecisionRequest) -> Result<Value, String> {
+        self.decide_approval_for_tenant(req, None)
+    }
+
+    pub fn decide_approval_for_tenant(
+        &self,
+        req: &ApprovalDecisionRequest,
+        tenant_id: Option<&str>,
+    ) -> Result<Value, String> {
+        if let Some(tenant) = tenant_id {
+            let pending = self.pending_approvals_for_tenant(Some(tenant))?;
+            if !pending.iter().any(|r| r.code == req.code) {
+                return Err(format!("approval not pending: {}", req.code));
+            }
+        }
         let decision = ApprovalDecision {
             approved: req.approved,
             actor: req.actor.clone(),

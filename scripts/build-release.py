@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""阶段二发行资产构建：终端内核 + 便携 zip + 自解压安装器 + SHA256SUMS。
+"""阶段三发行资产构建：终端内核 + 便携 zip + 自解压安装器 + SHA256SUMS。
 
 产物落在 `dist/v<version>/`，与 scripts/release_all.py::assets_for 的 4 资产口径一致：
   NexusAgent-<ver>-Portable.zip
@@ -21,7 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL_TOML = """\
-# NexusAgent 阶段二默认模型配置（本地 OpenAI 兼容端点，如 Ollama）
+# NexusAgent 阶段三默认模型配置（本地 OpenAI 兼容端点，如 Ollama）
 [local]
 enabled = true
 base_url = "http://127.0.0.1:11434/v1"
@@ -38,19 +38,23 @@ if not exist "%NEXUS_HOME%Config\\model.toml" (
 endlocal
 """
 README_TXT = """\
-NexusAgent — Claude Code 式终端自主循环内核 + WorkBuddy 式多形态任务工作台（阶段二）
+NexusAgent — 终端自主循环内核 + 多形态工作台 + TRAE IDE 原生桥与企业级治理（阶段三）
 
 用法：
   NexusAgent.cmd                       进入交互式终端
   nexus-server.exe run --goal "任务"    单次自主循环
-  nexus-server.exe serve --port 8765   本地 Web 任务工作台
+  nexus-server.exe serve --port 8765   本地 Web 任务工作台（移动端自适应）
   nexus-server.exe desktop             桌面壳（浏览器 App 模式）
   nexus-server.exe mcp                 stdio MCP Server
+  nexus-server.exe ide                 TRAE/VS Code 原生 stdio 桥（nexus-ide/1）
+  nexus-server.exe serve --multi-tenant --host 0.0.0.0  云端多租户模式（Bearer 鉴权）
+  nexus-server.exe tenant token quota backup restore compliance  企业级治理 CLI
   nexus-server.exe doctor              检查模型配置与 provider
 
+IDE 插件位于 ide\\trae-extension；将 nexusAgent.executablePath 指向本包 nexus-server.exe。
 首次使用请编辑 Config/model.toml 指向你的本地模型（或设置 NEXUS_CONFIG）。
 交互门禁对高风险工具默认询问 y/N，非交互 stdin 一律拒绝；
-多形态外壳可用 --gate channel 把审批请求投递到 Web/MCP 工作台。
+多形态外壳可用 --gate channel 把审批请求投递到 Web/MCP/IDE 工作台。
 数据与审计默认落在可执行文件同级 Data/nexus.db（NEXUS_DB 可覆盖）。
 """
 
@@ -110,6 +114,10 @@ def main() -> int:
     (portable / "NexusAgent.cmd").write_text(LAUNCHER_CMD, encoding="utf-8", newline="\r\n")
     (portable / "Config" / "model.toml").write_text(DEFAULT_MODEL_TOML, encoding="utf-8")
     (portable / "README.txt").write_text(README_TXT, encoding="utf-8")
+    shutil.copytree(
+        REPO / "ide" / "trae-extension",
+        portable / "ide" / "trae-extension",
+    )
 
     portable_zip = stage / f"NexusAgent-{ver}-Portable.zip"
     with zipfile.ZipFile(portable_zip, "w", compression=zipfile.ZIP_STORED) as zf:

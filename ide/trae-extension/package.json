@@ -1,0 +1,39 @@
+{
+  "name": "nexus-agent-ide",
+  "displayName": "NexusAgent Native Bridge",
+  "description": "TRAE / VS Code 原生集成：编辑器上下文注入、终端自主循环、跨端审批与验证证据流",
+  "version": "1.2.0",
+  "publisher": "AKAAKUNLEE",
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      { "command": "nexusAgent.startTask", "title": "NexusAgent: 启动自主循环" },
+      { "command": "nexusAgent.cancelTask", "title": "NexusAgent: 取消当前会话" },
+      { "command": "nexusAgent.showOutput", "title": "NexusAgent: 查看事件流" }
+    ],
+    "configuration": {
+      "title": "NexusAgent",
+      "properties": {
+        "nexusAgent.executablePath": {
+          "type": "string",
+          "default": "nexus-server",
+          "description": "nexus-server 可执行文件路径（默认从 PATH 查找）"
+        },
+        "nexusAgent.verifyCommand": {
+          "type": "string",
+          "default": "",
+          "description": "验证命令，例如 python -B -m unittest -q"
+        },
+        "nexusAgent.extraArgs": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "附加到 nexus-server ide 的参数，例如 --config PATH --db PATH"
+        }
+      }
+    }
+  }
+}

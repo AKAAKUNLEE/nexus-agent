@@ -21,6 +21,7 @@ pub struct SessionRow {
     pub goal: String,
     pub status: String,
     pub source: String,
+    pub tenant_id: String,
     pub created_ms: i64,
     pub updated_ms: i64,
     pub cancel_requested: bool,
@@ -28,7 +29,7 @@ pub struct SessionRow {
 }
 
 impl Store {
-    /// 创建或重启一个会话；重复 id 覆盖目标与来源并重置取消标志。
+    /// 创建或重启一个会话（本地租户）；重复 id 覆盖目标与来源并重置取消标志。
     pub fn upsert_session(
         &self,
         id: &str,
@@ -36,19 +37,32 @@ impl Store {
         source: &str,
         summary: Option<&str>,
     ) -> Result<()> {
+        self.upsert_session_for_tenant(id, goal, source, "local", summary)
+    }
+
+    /// 创建或重启一个指定租户的会话。
+    pub fn upsert_session_for_tenant(
+        &self,
+        id: &str,
+        goal: &str,
+        source: &str,
+        tenant_id: &str,
+        summary: Option<&str>,
+    ) -> Result<()> {
         let now = now_ms();
         self.with_conn(|c| {
             c.execute(
-                "INSERT INTO sessions(id, goal, status, source, created_ms, updated_ms, cancel_requested, summary)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)
+                "INSERT INTO sessions(id, goal, status, source, tenant_id, created_ms, updated_ms, cancel_requested, summary)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 0, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                    goal = excluded.goal,
                    status = excluded.status,
                    source = excluded.source,
+                   tenant_id = excluded.tenant_id,
                    updated_ms = excluded.updated_ms,
                    cancel_requested = 0,
                    summary = excluded.summary",
-                params![id, goal, SESSION_RUNNING, source, now, summary],
+                params![id, goal, SESSION_RUNNING, source, tenant_id, now, summary],
             )?;
             Ok(())
         })
@@ -92,11 +106,20 @@ impl Store {
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<SessionRow>> {
+        self.get_session_for_tenant(id, None)
+    }
+
+    /// 带租户隔离的会话查询；`tenant_id=None` 表示不限制（本地 CLI）。
+    pub fn get_session_for_tenant(
+        &self,
+        id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<Option<SessionRow>> {
         self.with_conn(|c| {
             c.query_row(
-                "SELECT id, goal, status, source, created_ms, updated_ms, cancel_requested, summary
-                 FROM sessions WHERE id = ?1",
-                params![id],
+                "SELECT id, goal, status, source, tenant_id, created_ms, updated_ms, cancel_requested, summary
+                 FROM sessions WHERE id = ?1 AND (?2 IS NULL OR tenant_id = ?2)",
+                params![id, tenant_id],
                 row_to_session,
             )
             .optional()
@@ -106,13 +129,23 @@ impl Store {
 
     /// 按创建时间倒序列出会话；`limit <= 0` 时使用 200。
     pub fn list_sessions(&self, limit: i64) -> Result<Vec<SessionRow>> {
+        self.list_sessions_for_tenant(None, limit)
+    }
+
+    /// 带租户隔离的会话列表。
+    pub fn list_sessions_for_tenant(
+        &self,
+        tenant_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<SessionRow>> {
         let limit = if limit <= 0 { 200 } else { limit.min(1000) };
         self.with_conn(|c| {
             let mut stmt = c.prepare(
-                "SELECT id, goal, status, source, created_ms, updated_ms, cancel_requested, summary
-                 FROM sessions ORDER BY created_ms DESC, id DESC LIMIT ?1",
+                "SELECT id, goal, status, source, tenant_id, created_ms, updated_ms, cancel_requested, summary
+                 FROM sessions WHERE (?1 IS NULL OR tenant_id = ?1)
+                 ORDER BY created_ms DESC, id DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![limit], row_to_session)?;
+            let rows = stmt.query_map(params![tenant_id, limit], row_to_session)?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
@@ -139,9 +172,10 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         goal: row.get(1)?,
         status: row.get(2)?,
         source: row.get(3)?,
-        created_ms: row.get(4)?,
-        updated_ms: row.get(5)?,
-        cancel_requested: row.get::<_, i64>(6)? != 0,
-        summary: row.get(7)?,
+        tenant_id: row.get(4)?,
+        created_ms: row.get(5)?,
+        updated_ms: row.get(6)?,
+        cancel_requested: row.get::<_, i64>(7)? != 0,
+        summary: row.get(8)?,
     })
 }

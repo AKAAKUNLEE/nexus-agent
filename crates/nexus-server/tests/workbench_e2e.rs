@@ -363,7 +363,7 @@ fn workbench_cancel_stops_running_session() {
     cleanup(&dir);
 }
 
-/// 桌面壳入口启动同一任务工作台，返回可离线打开的 HTML 与 schema v2 诊断。
+/// 桌面壳入口启动同一任务工作台，返回可离线打开的 HTML 与 schema v3 诊断。
 #[test]
 fn desktop_shell_serves_workbench_ui() {
     let dir = workspace("desktop");
@@ -381,7 +381,7 @@ fn desktop_shell_serves_workbench_ui() {
     let (code, doctor) = http_json("GET", &format!("{base}/api/doctor"), None);
     assert_eq!(code, 200);
     assert_eq!(doctor["protocol_version"], "v2");
-    assert_eq!(doctor["schema_version"], 2);
+    assert_eq!(doctor["schema_version"], 3);
     assert_eq!(doctor["provider_ready"], true);
     let _ = web.kill();
     let _ = web.wait();

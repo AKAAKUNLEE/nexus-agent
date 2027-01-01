@@ -191,8 +191,20 @@ pub fn wait_for_listening_url(child: &mut std::process::Child) -> String {
 }
 
 pub fn http_json(method: &str, url: &str, body: Option<&Value>) -> (u16, Value) {
+    http_json_with_token(method, url, body, None)
+}
+
+pub fn http_json_with_token(
+    method: &str,
+    url: &str,
+    body: Option<&Value>,
+    token: Option<&str>,
+) -> (u16, Value) {
     let mut cmd = Command::new("curl");
     cmd.args(["-s", "-S", "-X", method, "-w", "\n%{http_code}", url]);
+    if let Some(t) = token {
+        cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
+    }
     if let Some(v) = body {
         cmd.args(["-H", "Content-Type: application/json", "--data-binary", &v.to_string()]);
     }
@@ -213,6 +225,37 @@ pub fn http_text(url: &str) -> String {
         .output()
         .expect("spawn curl");
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// 向 stdio 桥发送 NDJSON 帧并收集响应/通知（关闭 stdin 后一次读尽 stdout）。
+pub fn run_ndjson(dir: &Path, args: &[String], frames: &[Value]) -> (i32, Vec<Value>, String) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nexus-server"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nexus-server ide");
+    {
+        let stdin = child.stdin.take().expect("stdin piped");
+        let mut writer = std::io::BufWriter::new(stdin);
+        for frame in frames {
+            writeln!(writer, "{}", frame).expect("write frame");
+        }
+        writer.flush().expect("flush frames");
+    }
+    let out = child.wait_with_output().expect("wait ide bridge");
+    let lines = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    (
+        out.status.code().unwrap_or(-1),
+        lines,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 pub fn wait_until<F>(timeout: Duration, mut pred: F) -> bool

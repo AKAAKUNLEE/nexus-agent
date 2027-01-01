@@ -6,11 +6,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 
 use nexus_store::audit::AuditEntry;
+use nexus_store::{AuthPrincipal, ROLE_ADMIN, Store};
 use serde_json::{Value, json};
 
 use crate::workbench::{ApprovalDecisionRequest, StartRequest, Workbench, approval_json};
@@ -20,6 +22,8 @@ pub struct WebOptions {
     pub port: u16,
     pub desktop: bool,
     pub open_browser: bool,
+    /// 企业级多租户模式：/api/* 强制 Bearer 令牌鉴权、租户隔离与日配额门禁。
+    pub multi_tenant: bool,
 }
 
 impl Default for WebOptions {
@@ -29,6 +33,7 @@ impl Default for WebOptions {
             port: 8765,
             desktop: false,
             open_browser: true,
+            multi_tenant: false,
         }
     }
 }
@@ -44,13 +49,14 @@ pub fn serve(workbench: Arc<Workbench>, options: &WebOptions) -> Result<(), Stri
     if options.desktop && options.open_browser {
         open_desktop(&url);
     }
+    let multi_tenant = options.multi_tenant;
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 let wb = Arc::clone(&workbench);
                 let _ = thread::Builder::new()
                     .name("nexus-web-conn".into())
-                    .spawn(move || handle_connection(stream, &wb));
+                    .spawn(move || handle_connection(stream, &wb, multi_tenant));
             }
             Err(_) => break,
         }
@@ -80,7 +86,11 @@ pub fn open_desktop(url: &str) -> bool {
         .is_ok()
 }
 
-fn handle_connection(mut stream: std::net::TcpStream, wb: &Workbench) -> std::io::Result<()> {
+fn handle_connection(
+    mut stream: std::net::TcpStream,
+    wb: &Workbench,
+    multi_tenant: bool,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut head = String::new();
     if reader.read_line(&mut head)? == 0 {
@@ -90,28 +100,41 @@ fn handle_connection(mut stream: std::net::TcpStream, wb: &Workbench) -> std::io
     let method = parts.next().unwrap_or("GET").to_uppercase();
     let path = parts.next().unwrap_or("/").to_owned();
     let mut content_len = 0usize;
+    let mut auth: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth = Some(v.trim().to_owned());
+            }
         }
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         reader.read_exact(&mut body)?;
     }
-    let (status, content_type, payload) = route(wb, &method, &path, &body);
+    let (status, content_type, payload) = route(
+        wb,
+        &method,
+        &path,
+        &body,
+        auth.as_deref(),
+        multi_tenant,
+    );
     let reason = match status {
         200 => "OK",
         201 => "Created",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         _ => "Error",
     };
     let header = format!(
@@ -123,43 +146,97 @@ fn handle_connection(mut stream: std::net::TcpStream, wb: &Workbench) -> std::io
     stream.flush()
 }
 
-fn route(wb: &Workbench, method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+fn route(
+    wb: &Workbench,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    auth: Option<&str>,
+    multi_tenant: bool,
+) -> (u16, &'static str, Vec<u8>) {
     let (path_only, query) = path.split_once('?').unwrap_or((path, ""));
-    let segments: Vec<&str> = path_only.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let segments: Vec<&str> = path_only
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if method == "GET" && segments == ["api", "health"] {
+        return ok_json(json!({"ok": true, "version": crate::VERSION, "multi_tenant": multi_tenant}));
+    }
+
+    if method == "GET" && segments.is_empty() {
+        return (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec());
+    }
+
+    // 仅 /api/* 强制 Bearer 鉴权；单页工作台本身可匿名加载，由前端填写令牌。
+    let principal: Option<AuthPrincipal> = if multi_tenant && segments.first().is_some_and(|s| *s == "api") {
+        match auth.and_then(|a| a.strip_prefix("Bearer ")).and_then(|t| wb.engine().store.verify_token(t).ok().flatten()) {
+            Some(p) => Some(p),
+            None => return (401, "application/json", json!({"error": "unauthorized"}).to_string().into_bytes()),
+        }
+    } else {
+        None
+    };
+    let tenant = principal.as_ref().map(|p| p.tenant_id.as_str());
+    let is_admin = principal.as_ref().is_some_and(|p| p.role == ROLE_ADMIN);
+    let store: &Store = &wb.engine().store;
 
     match (method, segments.as_slice()) {
-        ("GET", []) => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
         ("GET", ["api", "doctor"]) => ok_json(wb.doctor()),
+        ("GET", ["api", "me"]) => {
+            let p = match &principal {
+                Some(p) => p,
+                None => return error_json("multi-tenant mode required".to_owned()),
+            };
+            match (store.get_tenant(&p.tenant_id), store.get_quota(&p.tenant_id), store.usage_today(&p.tenant_id)) {
+                (Ok(Some(t)), Ok(q), Ok(u)) => ok_json(json!({
+                    "principal": p, "tenant": t, "quota": q, "usage_today": u,
+                })),
+                _ => error_json("tenant not found".to_owned()),
+            }
+        }
         ("GET", ["api", "sessions"]) => {
             let limit = query_param(query, "limit").and_then(|v| v.parse().ok()).unwrap_or(200);
-            ok_result(wb.list(limit).map(|v| serde_json::to_value(v).unwrap()))
+            ok_result(wb.list_for_tenant(tenant, limit).map(|v| serde_json::to_value(v).unwrap()))
         }
         ("POST", ["api", "sessions"]) => {
-            let req: StartRequest = match serde_json::from_slice(body) {
+            let mut req: StartRequest = match serde_json::from_slice(body) {
                 Ok(v) => v,
                 Err(e) => return bad_request(e.to_string()),
             };
+            if let Some(t) = tenant {
+                match store.check_quota(t) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(msg)) => return (429, "application/json", json!({"error": msg}).to_string().into_bytes()),
+                    Err(e) => return error_json(e.to_string()),
+                }
+                if let Err(e) = store.charge_session_start(t) {
+                    return error_json(e.to_string());
+                }
+                req.tenant_id = Some(t.to_owned());
+            }
             ok_result(wb.start(req).map(|v| serde_json::to_value(v).unwrap()))
         }
         ("GET", ["api", "sessions", id]) => {
-            ok_result(wb.get(id).map(|v| serde_json::to_value(v).unwrap()))
+            ok_result(wb.get_for_tenant(id, tenant).map(|v| serde_json::to_value(v).unwrap()))
         }
         ("POST", ["api", "sessions", id, "cancel"]) => {
-            ok_result(wb.cancel(id).map(|v| serde_json::to_value(v).unwrap()))
+            ok_result(wb.cancel_for_tenant(id, tenant).map(|v| serde_json::to_value(v).unwrap()))
         }
         ("GET", ["api", "sessions", id, "events"]) => {
             let limit = query_param(query, "limit").and_then(|v| v.parse().ok()).unwrap_or(500);
-            ok_result(wb.events(id, limit).map(Value::Array))
+            ok_result(wb.events_for_tenant(id, tenant, limit).map(Value::Array))
         }
         ("GET", ["api", "sessions", id, "audit"]) => {
             let limit = query_param(query, "limit").and_then(|v| v.parse().ok()).unwrap_or(500);
-            ok_result(wb.audit(id, limit).map(|v| serde_json::to_value(v).unwrap()))
+            ok_result(wb.audit_for_tenant(id, tenant, limit).map(|v| serde_json::to_value(v).unwrap()))
         }
         ("GET", ["api", "sessions", id, "transcript"]) => {
-            ok_result(wb.transcript(id).map(|v| serde_json::to_value(v).unwrap()))
+            ok_result(wb.transcript_for_tenant(id, tenant).map(|v| serde_json::to_value(v).unwrap()))
         }
         ("GET", ["api", "approvals"]) => {
-            let pending: Vec<Value> = match wb.pending_approvals() {
+            let pending: Vec<Value> = match wb.pending_approvals_for_tenant(tenant) {
                 Ok(rows) => rows.iter().map(approval_json).collect(),
                 Err(e) => return error_json(e),
             };
@@ -177,21 +254,41 @@ fn route(wb: &Workbench, method: &str, path: &str, body: &[u8]) -> (u16, &'stati
                 Ok(v) => v,
                 Err(e) => return bad_request(e.to_string()),
             };
-            ok_result(wb.decide_approval(&req))
+            ok_result(wb.decide_approval_for_tenant(&req, tenant))
         }
         ("GET", ["api", "events", "stream"]) => {
             let session_id = query_param(query, "session_id").unwrap_or("");
+            if !session_id.is_empty()
+                && let Err(e) = wb.get_for_tenant(session_id, tenant)
+            {
+                return error_json(e);
+            }
+            // 多租户模式下无 session_id 的全局流必须按租户会话白名单过滤，避免跨租户审计泄漏。
+            let allowed_sessions: Option<std::collections::HashSet<String>> = match tenant {
+                Some(t) if session_id.is_empty() => match store.list_sessions_for_tenant(Some(t), 1000) {
+                    Ok(rows) => Some(rows.into_iter().map(|r| r.id).collect()),
+                    Err(e) => return error_json(e.to_string()),
+                },
+                _ => None,
+            };
             let after: Option<i64> = query_param(query, "after_seq")
                 .and_then(|v| v.parse().ok());
             let limit = query_param(query, "limit").and_then(|v| v.parse().ok()).unwrap_or(200);
-            let entries = wb.engine().store.query_audit_since(
+            let entries = store.query_audit_since(
                 if session_id.is_empty() { None } else { Some(session_id) },
                 None,
                 after,
-                limit,
+                limit.max(allowed_sessions.as_ref().map_or(1, std::collections::HashSet::len) as i64),
             );
             match entries {
                 Ok(entries) => {
+                    let entries: Vec<AuditEntry> = match &allowed_sessions {
+                        Some(allowed) => entries
+                            .into_iter()
+                            .filter(|e| e.session_id.as_deref().is_some_and(|id| allowed.contains(id)))
+                            .collect(),
+                        None => entries,
+                    };
                     let mut sse = String::from("retry: 1000\n");
                     for e in entries {
                         sse.push_str(&format!("data: {}\n\n", audit_sse_json(&e)));
@@ -201,8 +298,174 @@ fn route(wb: &Workbench, method: &str, path: &str, body: &[u8]) -> (u16, &'stati
                 Err(e) => error_json(format!("query stream: {e}")),
             }
         }
+        // 企业级合规审计 CSV 导出（仅 admin）。
+        ("GET", ["api", "compliance.csv"]) => {
+            if !is_admin {
+                return (403, "application/json", json!({"error": "admin role required"}).to_string().into_bytes());
+            }
+            let rows = match store.query_audit(None, None, 50_000) {
+                Ok(v) => v,
+                Err(e) => return error_json(e.to_string()),
+            };
+            (200, "text/csv; charset=utf-8", compliance_csv(&rows).into_bytes())
+        }
+        // 云端管理 API：创建租户、签发/吊销令牌、配置配额（仅 admin）。
+        ("GET", ["api", "admin", "tenants"]) => {
+            if !is_admin { return forbidden(); }
+            ok_result(store.list_tenants().map(|v| serde_json::to_value(v).unwrap()).map_err(|e| e.to_string()))
+        }
+        ("POST", ["api", "admin", "tenants"]) => {
+            if !is_admin { return forbidden(); }
+            let v: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return bad_request(e.to_string()) };
+            let id = v["id"].as_str().unwrap_or("");
+            let name = v["name"].as_str().unwrap_or(id);
+            if id.is_empty() { return bad_request("id required".into()); }
+            match store.create_tenant(id, name) {
+                Ok(()) => {
+                    admin_audit(store, principal.as_ref(), "governance_tenant_create", &json!({"id": id, "name": name}));
+                    ok_json(json!({"created": true, "id": id}))
+                }
+                Err(e) => error_json(e.to_string()),
+            }
+        }
+        ("POST", ["api", "admin", "tenants", id, "status"]) => {
+            if !is_admin { return forbidden(); }
+            let v: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return bad_request(e.to_string()) };
+            let status = v["status"].as_str().unwrap_or("");
+            if status != nexus_store::TENANT_ACTIVE && status != nexus_store::TENANT_SUSPENDED {
+                return bad_request("status must be active|suspended".into());
+            }
+            match store.set_tenant_status(id, status) {
+                Ok(true) => {
+                    admin_audit(store, principal.as_ref(), "governance_tenant_status", &json!({"id": id, "status": status}));
+                    ok_json(json!({"id": id, "status": status}))
+                }
+                Ok(false) => error_json(format!("tenant not found: {id}")),
+                Err(e) => error_json(e.to_string()),
+            }
+        }
+        ("POST", ["api", "admin", "tokens"]) => {
+            if !is_admin { return forbidden(); }
+            let v: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return bad_request(e.to_string()) };
+            let tid = v["tenant_id"].as_str().unwrap_or("");
+            let role = v["role"].as_str().unwrap_or("member");
+            if role != nexus_store::ROLE_ADMIN && role != nexus_store::ROLE_MEMBER {
+                return bad_request("role must be admin|member".into());
+            }
+            match store.issue_token(tid, role) {
+                Ok((token_id, secret)) => {
+                    admin_audit(store, principal.as_ref(), "governance_token_issue", &json!({"id": token_id, "tenant_id": tid, "role": role}));
+                    ok_json(json!({"id": token_id, "tenant_id": tid, "role": role, "token": secret}))
+                }
+                Err(e) => error_json(e.to_string()),
+            }
+        }
+        ("POST", ["api", "admin", "tokens", id, "revoke"]) => {
+            if !is_admin { return forbidden(); }
+            match store.revoke_token(id) {
+                Ok(true) => {
+                    admin_audit(store, principal.as_ref(), "governance_token_revoke", &json!({"id": id}));
+                    ok_json(json!({"id": id, "revoked": true}))
+                }
+                Ok(false) => error_json(format!("token not found or already revoked: {id}")),
+                Err(e) => error_json(e.to_string()),
+            }
+        }
+        ("GET", ["api", "admin", "quota"]) => {
+            if !is_admin { return forbidden(); }
+            let tid = query_param(query, "tenant_id").unwrap_or("local");
+            match (store.get_quota(tid), store.usage_today(tid)) {
+                (Ok(q), Ok(u)) => ok_json(json!({"quota": q, "usage_today": u})),
+                (Err(e), _) | (_, Err(e)) => error_json(e.to_string()),
+            }
+        }
+        ("POST", ["api", "admin", "quota"]) => {
+            if !is_admin { return forbidden(); }
+            let v: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return bad_request(e.to_string()) };
+            let tid = v["tenant_id"].as_str().unwrap_or("");
+            let sessions = v["max_sessions_per_day"].as_i64().unwrap_or(100);
+            let tokens = v["max_tokens_per_day"].as_i64().unwrap_or(1_000_000);
+            let cost = v["max_cost_micros_per_day"].as_i64().unwrap_or(100_000_000);
+            if tid.is_empty() || sessions < 0 || tokens < 0 || cost < 0 {
+                return bad_request("invalid quota parameters".into());
+            }
+            match store.set_quota(tid, sessions, tokens, cost) {
+                Ok(()) => {
+                    admin_audit(store, principal.as_ref(), "governance_quota_set", &json!({"tenant_id": tid, "max_sessions_per_day": sessions, "max_tokens_per_day": tokens, "max_cost_micros_per_day": cost}));
+                    ok_json(store.get_quota(tid).map(|q| serde_json::to_value(q).unwrap()).unwrap_or(Value::Null))
+                }
+                Err(e) => error_json(e.to_string()),
+            }
+        }
+        ("GET", ["api", "admin", "backups"]) => {
+            if !is_admin { return forbidden(); }
+            let limit = query_param(query, "limit").and_then(|v| v.parse().ok()).unwrap_or(50);
+            ok_result(store.list_backups(None, limit).map(|v| serde_json::to_value(v).unwrap()).map_err(|e| e.to_string()))
+        }
+        ("POST", ["api", "admin", "backup"]) => {
+            if !is_admin { return forbidden(); }
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let tid = v["tenant_id"].as_str().unwrap_or("local");
+            let path = match v["path"].as_str() {
+                Some(p) if !p.is_empty() => PathBuf::from(p),
+                _ => return bad_request("path required".into()),
+            };
+            match store.backup_to(&path, tid) {
+                Ok(row) => {
+                    admin_audit(store, principal.as_ref(), "governance_backup", &serde_json::to_value(&row).unwrap());
+                    ok_json(serde_json::to_value(row).unwrap())
+                }
+                Err(e) => error_json(e.to_string()),
+            }
+        }
+        ("POST", ["api", "admin", "restore"]) => {
+            if !is_admin { return forbidden(); }
+            let v: Value = match serde_json::from_slice(body) { Ok(v) => v, Err(e) => return bad_request(e.to_string()) };
+            let path = match v["path"].as_str() {
+                Some(p) if !p.is_empty() => PathBuf::from(p),
+                _ => return bad_request("path required".into()),
+            };
+            match store.restore_from(&path) {
+                Ok(()) => ok_json(json!({"restored": true, "path": path.to_string_lossy()})),
+                Err(e) => error_json(e.to_string()),
+            }
+        }
         (_, ["api", ..]) => (405, "application/json", json!({"error": "method not allowed"}).to_string().into_bytes()),
         _ => (404, "application/json", json!({"error": "not found"}).to_string().into_bytes()),
+    }
+}
+
+fn forbidden() -> (u16, &'static str, Vec<u8>) {
+    (403, "application/json", json!({"error": "admin role required"}).to_string().into_bytes())
+}
+
+fn admin_audit(store: &Store, principal: Option<&AuthPrincipal>, kind: &str, payload: &Value) {
+    let actor = principal.map(|p| p.token_id.clone());
+    let _ = store.append_audit(kind, None, actor.as_deref(), payload);
+}
+
+fn compliance_csv(rows: &[AuditEntry]) -> String {
+    let mut out = String::from("seq,ts_ms,kind,session_id,actor,payload_json\n");
+    for e in rows {
+        let cells = [
+            e.seq.to_string(),
+            e.ts_ms.to_string(),
+            csv_cell(&e.kind),
+            csv_cell(e.session_id.as_deref().unwrap_or("")),
+            csv_cell(e.actor.as_deref().unwrap_or("")),
+            csv_cell(&e.payload.to_string()),
+        ];
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+fn csv_cell(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
     }
 }
 
@@ -252,8 +515,8 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <style>
 :root{--bg:#0f1117;--panel:#171a23;--line:#2a2f3d;--text:#e6e9f2;--muted:#939bb0;--accent:#5b8cff;--ok:#3ddc97;--warn:#ffb454;--err:#ff6b6b}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,Segoe UI,sans-serif}
-header{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
-header b{font-size:16px}header small{color:var(--muted);margin-left:12px}
+header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+header b{font-size:16px}header small{color:var(--muted);margin-left:12px}.head-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.meta{color:var(--muted);font-size:12px}
 .grid{display:grid;grid-template-columns:300px 1fr 290px;height:calc(100vh - 53px)}
 .col{border-right:1px solid var(--line);padding:14px;overflow:auto}.col:last-child{border-right:0}
 h2{margin:0 0 10px;font-size:13px;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
@@ -269,12 +532,14 @@ form{display:grid;gap:8px;margin-bottom:14px}.row{display:flex;gap:8px}.row>*{fl
 .badge.done{color:var(--ok)}.badge.running{color:var(--accent)}.badge.failed{color:var(--err)}.badge.cancelled{color:var(--warn)}
 .log{font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;background:#10131b;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:calc(100vh - 220px);overflow:auto}
 .empty{color:var(--muted)}
+@media (max-width:860px){.grid{grid-template-columns:1fr;height:auto}.col{border-right:0;border-bottom:1px solid var(--line)}.log{max-height:50vh}}
 </style>
 </head>
 <body>
-<header><div><b>NexusAgent Workbench</b><small id="doctor">loading doctor...</small></div><div><small>阶段二 · 多形态同源内核</small></div></header>
+<header><div><b>NexusAgent Workbench</b><small id="doctor">loading doctor...</small></div><div class="head-right"><small>阶段三 · IDE / 移动云端 / 企业级治理</small><input id="token" type="password" placeholder="Bearer token（多租户模式）" style="width:190px"></div></header>
 <div class="grid">
   <div class="col">
+    <div id="me" class="meta"></div>
     <h2>新建任务</h2>
     <form id="newForm">
       <textarea id="goal" placeholder="描述目标，例如：修复 test_calc.py 直到通过" required></textarea>
@@ -295,11 +560,23 @@ form{display:grid;gap:8px;margin-bottom:14px}.row{display:flex;gap:8px}.row>*{fl
 const $ = id => document.getElementById(id);
 let selected = null, cursor = 0;
 const esc = s => String(s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-async function api(path, opts){const r = await fetch(path, opts); return r.json();}
+async function api(path, opts){
+  opts = opts || {};
+  const token = $('token').value.trim();
+  const h = Object.assign({}, opts.headers || {});
+  if(token) h['Authorization'] = 'Bearer ' + token;
+  return fetch(path, Object.assign({}, opts, {headers:h})).then(r => r.json().catch(()=>({})));
+}
 async function refreshDoctor(){const d = await api('/api/doctor'); $('doctor').textContent = `v${d.version} · schema v${d.schema_version} · gate=${d.gate} · ${d.provider_ready?'provider ready':'provider unavailable'}`;}
+async function refreshMe(){
+  const token = $('token').value.trim();
+  if(!token){$('me').textContent='';return;}
+  const d = await api('/api/me');
+  $('me').textContent = d.tenant ? `${d.tenant.name} (${d.principal.role}) · 今日会话 ${d.usage_today.sessions}/${d.quota.max_sessions_per_day} · token ${d.usage_today.tokens_in+d.usage_today.tokens_out}/${d.quota.max_tokens_per_day}` : (d.error || '');
+}
 async function refreshSessions(){
   const d = await api('/api/sessions?limit=100');
-  const items = d || [];
+  const items = Array.isArray(d) ? d : [];
   if(!selected && items.length) selected = items[0].id;
   $('sessions').innerHTML = items.length ? items.map(s => `<div class="item ${s.id===selected?'active':''}" onclick="select('${esc(s.id)}')">
     <div><span class="badge ${esc(s.status)}">${esc(s.status)}</span> <b>${esc(s.id)}</b></div>
@@ -342,7 +619,8 @@ $('newForm').addEventListener('submit', async e => {
   const s = await api('/api/sessions', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   $('goal').value=''; selected = s.id; cursor=0; await refreshSessions(); await refreshEvents();
 });
-refreshDoctor(); refreshSessions(); refreshApprovals();
+$('token').addEventListener('change', ()=>{selected=null;refreshMe();refreshSessions();refreshApprovals();});
+refreshDoctor(); refreshMe(); refreshSessions(); refreshApprovals();
 setInterval(()=>{refreshSessions();refreshEvents();refreshApprovals();}, 1200);
 </script>
 </body>

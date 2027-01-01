@@ -1,8 +1,9 @@
-//! NexusAgent 终端壳 + WorkBuddy 式多形态工作台（阶段二）：
+//! NexusAgent 终端壳 + 多形态工作台 + IDE 原生桥 + 企业级治理（阶段三）：
 //! 唯一入口是 [`engine::Engine`] 装配的终端自主循环内核。
 
 pub mod cli;
 pub mod engine;
+pub mod ide;
 pub mod mcp;
 pub mod web;
 pub mod workbench;
