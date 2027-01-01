@@ -1,9 +1,14 @@
-//! NexusAgent 终端壳（阶段一）：唯一入口是 [`engine::Engine`] 装配的终端自主循环内核。
+//! NexusAgent 终端壳 + WorkBuddy 式多形态工作台（阶段二）：
+//! 唯一入口是 [`engine::Engine`] 装配的终端自主循环内核。
 
 pub mod cli;
 pub mod engine;
+pub mod mcp;
+pub mod web;
+pub mod workbench;
 
 pub use engine::{Engine, EngineOptions, GateChoice};
+pub use workbench::{StartRequest, Workbench};
 
 /// 包版本（`--version` 与诊断输出共用）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

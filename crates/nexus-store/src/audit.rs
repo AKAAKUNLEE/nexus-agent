@@ -1,12 +1,13 @@
 //! 只追加审计账本。不提供 update/delete API；`seq` 自增主键保证全局顺序。
 
 use rusqlite::params;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::Result;
 use crate::{Store, now_ms};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuditEntry {
     pub seq: i64,
     pub ts_ms: i64,

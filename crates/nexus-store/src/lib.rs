@@ -1,27 +1,33 @@
-//! NexusAgent SQLite 仓储层（阶段一：最小内核）。
+//! NexusAgent SQLite 仓储层（阶段二：工作台会话 + 最小内核）。
 //!
-//! 四张表：`kv`、`audit_log`（只追加）、`approvals`（待决审批）、
-//! `transcripts`（终端会话记录）。`Store` 内部 `Mutex<Connection>`，Send + Sync。
+//! 五张表：`kv`、`audit_log`（只追加）、`approvals`（待决审批）、
+//! `transcripts`（终端会话记录）、`sessions`（工作台任务列表）。
+//! `Store` 内部 `Mutex<Connection>`，Send + Sync。
 
 pub mod approval_repo;
 pub mod audit;
 pub mod error;
 pub mod migrate;
+pub mod session_repo;
 
 pub use approval_repo::{
     APPROVAL_APPROVED, APPROVAL_PENDING, APPROVAL_REJECTED, ApprovalInput, ApprovalRow,
 };
 pub use audit::AuditEntry;
 pub use error::{Result, StoreError};
+pub use session_repo::{
+    SESSION_CANCELLED, SESSION_DONE, SESSION_FAILED, SESSION_RUNNING, SessionRow,
+};
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, params};
+use serde::Serialize;
 use serde_json::Value;
 
 /// 一条终端会话消息记录。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TranscriptEntry {
     pub seq: i64,
     pub session_id: String,

@@ -16,8 +16,9 @@ pub mod terminal_loop;
 
 pub use approval::{
     AUDIT_APPROVAL_DECISION, AUDIT_APPROVAL_REQUESTED, ApprovalDecision, ApprovalGate,
-    ApprovalKind, ApprovalRequest, PolicyGate, ScriptedGate, TtyGate, decide_with_audit,
-    new_approval_code, policy_auto_approve, requires_approval, risk_of, RiskLevel,
+    ApprovalKind, ApprovalRequest, ApprovalResponder, ChannelGate, PolicyGate, ScriptedGate,
+    TtyGate, decide_with_audit, new_approval_code, policy_auto_approve, requires_approval, risk_of,
+    RiskLevel,
 };
 pub use budget::{AUDIT_BUDGET_EXCEEDED, BudgetCheck, BudgetLedger};
 pub use config::RuntimeConfig;

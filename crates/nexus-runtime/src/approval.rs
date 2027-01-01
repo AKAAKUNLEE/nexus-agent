@@ -250,7 +250,7 @@ pub struct ChannelGate {
 }
 
 pub struct ApprovalResponder {
-    req_rx: mpsc::Receiver<ApprovalRequest>,
+    req_rx: Mutex<mpsc::Receiver<ApprovalRequest>>,
     waiters: std::sync::Arc<Mutex<HashMap<String, mpsc::Sender<ApprovalDecision>>>>,
 }
 
@@ -265,7 +265,10 @@ impl ChannelGate {
                 timeout,
                 store,
             }),
-            ApprovalResponder { req_rx, waiters },
+            ApprovalResponder {
+                req_rx: Mutex::new(req_rx),
+                waiters,
+            },
         )
     }
 }
@@ -313,7 +316,11 @@ impl ApprovalGate for ChannelGate {
 
 impl ApprovalResponder {
     pub fn recv_request(&self) -> Option<ApprovalRequest> {
-        self.req_rx.recv().ok()
+        self.req_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv()
+            .ok()
     }
 
     pub fn respond(&self, code: &str, decision: ApprovalDecision) -> bool {

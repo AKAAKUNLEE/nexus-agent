@@ -1,8 +1,15 @@
-//! Claude Code 式终端壳（阶段一）。
+//! Claude Code 式终端壳 + WorkBuddy 式多形态外壳（阶段二）。
 //!
 //! 子命令：
 //!   nexus-server                      进入交互式终端（`/exit` `/clear` `/compact` `/help`）
 //!   nexus-server run --goal TEXT      单次自主循环（流式事件 + 证据复核）
+//!   nexus-server mcp                  stdio MCP Server（JSON-RPC 2.0）
+//!   nexus-server serve [--port N]     本地 Web 任务工作台
+//!   nexus-server desktop [--port N]   桌面壳（浏览器 App 模式打开任务工作台）
+//!   nexus-server sessions             任务工作台会话列表 / 状态
+//!   nexus-server cancel --session ID  请求取消会话
+//!   nexus-server approve --code CODE  批准一条待决审批
+//!   nexus-server deny --code CODE     拒绝一条待决审批
 //!   nexus-server audit [--session ID] [--kind K] [--limit N]
 //!   nexus-server transcript --session ID [--limit N]
 //!   nexus-server clear --session ID
@@ -16,12 +23,14 @@
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nexus_protocol::{ApprovalPolicy, Budget, LoopEvent, Privacy, ResultStatus};
 use nexus_runtime::{LoopOptions, LoopOutcome};
 use serde_json::{Value, json};
 
 use crate::engine::{Engine, EngineOptions, GateChoice};
+use crate::workbench::{ApprovalDecisionRequest, Workbench};
 
 const VALUE_FLAGS: &[&str] = &[
     "goal",
@@ -41,8 +50,23 @@ const VALUE_FLAGS: &[&str] = &[
     "limit",
     "kind",
     "verify-timeout",
+    "approval-timeout",
+    "host",
+    "port",
+    "code",
+    "actor",
+    "reason",
 ];
-const BOOL_FLAGS: &[&str] = &["yes", "json", "resume", "help", "version"];
+const BOOL_FLAGS: &[&str] = &[
+    "yes",
+    "json",
+    "resume",
+    "help",
+    "version",
+    "no-open",
+    "approve",
+    "deny",
+];
 const DEFAULT_LIMIT: i64 = 200;
 const MAX_LIMIT: i64 = 2_000;
 
@@ -121,6 +145,13 @@ pub fn dispatch(args: &[String]) -> i32 {
             0
         }
         Some("run") => cmd_run(&args[1..]),
+        Some("mcp") => cmd_mcp(&args[1..]),
+        Some("serve") => cmd_serve(&args[1..], false),
+        Some("desktop") => cmd_serve(&args[1..], true),
+        Some("sessions") => cmd_sessions(&args[1..]),
+        Some("cancel") => cmd_cancel(&args[1..]),
+        Some("approve") => cmd_decide(&args[1..], true),
+        Some("deny") => cmd_decide(&args[1..], false),
         Some("audit") => cmd_audit(&args[1..]),
         Some("transcript") => cmd_transcript(&args[1..]),
         Some("clear") => cmd_clear(&args[1..]),
@@ -187,6 +218,13 @@ fn build_options(parsed: &Parsed) -> Result<EngineOptions, String> {
         options.verify_timeout = std::time::Duration::from_secs(
             raw.parse::<u64>()
                 .map_err(|_| format!("invalid --verify-timeout: {raw}"))?
+                .clamp(1, 7200),
+        );
+    }
+    if let Some(raw) = parsed.value("approval-timeout") {
+        options.approval_timeout = std::time::Duration::from_secs(
+            raw.parse::<u64>()
+                .map_err(|_| format!("invalid --approval-timeout: {raw}"))?
                 .clamp(1, 7200),
         );
     }
@@ -263,9 +301,9 @@ fn cmd_run(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let recovered = engine.recover_pending_approvals();
-    if recovered > 0 {
-        eprintln!("[recover] denied {recovered} stale approval(s) fail-safe");
+    let (stale_approvals, interrupted) = engine.recover_pending();
+    if stale_approvals > 0 || interrupted > 0 {
+        eprintln!("[recover] denied {stale_approvals} stale approval(s), failed {interrupted} interrupted session(s) fail-safe");
     }
 
     let json_mode = parsed.has("json");
@@ -296,9 +334,9 @@ fn cmd_repl(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let recovered = engine.recover_pending_approvals();
-    if recovered > 0 {
-        eprintln!("[recover] denied {recovered} stale approval(s) fail-safe");
+    let (stale_approvals, interrupted) = engine.recover_pending();
+    if stale_approvals > 0 || interrupted > 0 {
+        eprintln!("[recover] denied {stale_approvals} stale approval(s), failed {interrupted} interrupted session(s) fail-safe");
     }
     let mut loop_opts = match build_loop_options(&Parsed {
         positionals: Vec::new(),
@@ -691,13 +729,201 @@ fn cmd_doctor(args: &[String]) -> i32 {
     if config_ok && store_ok && ready { 0 } else { 1 }
 }
 
+fn open_workbench(parsed: &Parsed) -> Result<Arc<Workbench>, String> {
+    let engine = Arc::new(open_engine(parsed)?);
+    let _ = engine.recover_pending();
+    Ok(Arc::new(Workbench::new(engine)))
+}
+
+fn cmd_mcp(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let wb = match open_workbench(&parsed) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("engine init failed: {e}");
+            return 2;
+        }
+    };
+    match crate::mcp::serve(wb) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("mcp server failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_serve(args: &[String], desktop: bool) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let wb = match open_workbench(&parsed) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("engine init failed: {e}");
+            return 2;
+        }
+    };
+    let mut opts = crate::web::WebOptions {
+        desktop,
+        open_browser: !parsed.has("no-open"),
+        ..Default::default()
+    };
+    if let Some(host) = parsed.value("host") {
+        opts.host = host.to_owned();
+    }
+    if let Some(raw) = parsed.value("port") {
+        match raw.parse::<u16>() {
+            Ok(port) => opts.port = port,
+            Err(_) => {
+                eprintln!("invalid --port: {raw}");
+                return 2;
+            }
+        }
+    }
+    match crate::web::serve(wb, &opts) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("workbench server failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_sessions(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let store = match open_store(&parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let result = if let Some(id) = parsed.value("session") {
+        store
+            .get_session(id)
+            .map(|v| v.map(|s| serde_json::to_value(s).unwrap()).unwrap_or(Value::Null))
+    } else {
+        let limit = parsed.limit().unwrap_or(200);
+        store.list_sessions(limit).map(|v| serde_json::to_value(v).unwrap())
+    };
+    match result {
+        Ok(v) => {
+            print_json(&v);
+            0
+        }
+        Err(e) => {
+            eprintln!("sessions query: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_cancel(args: &[String]) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let Some(id) = parsed.value("session") else {
+        eprintln!("cancel requires --session ID");
+        return 2;
+    };
+    let store = match open_store(&parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    match store.request_cancel(id) {
+        Ok(true) => {
+            print_json(&json!({"session_id": id, "cancel_requested": true}));
+            0
+        }
+        Ok(false) => {
+            eprintln!("session not found: {id}");
+            1
+        }
+        Err(e) => {
+            eprintln!("cancel failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_decide(args: &[String], approved: bool) -> i32 {
+    let parsed = match parse(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let Some(code) = parsed.value("code") else {
+        eprintln!("decision requires --code CODE");
+        return 2;
+    };
+    let wb = match open_workbench(&parsed) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("engine init failed: {e}");
+            return 2;
+        }
+    };
+    let req = ApprovalDecisionRequest {
+        code: code.to_owned(),
+        approved,
+        actor: parsed
+            .value("actor")
+            .unwrap_or("cli")
+            .to_owned(),
+        reason: parsed.value("reason").map(str::to_owned),
+    };
+    match wb.decide_approval(&req) {
+        Ok(v) => {
+            print_json(&v);
+            0
+        }
+        Err(e) => {
+            eprintln!("approval decision failed: {e}");
+            1
+        }
+    }
+}
+
 pub fn usage() {
     eprintln!(
-        "NexusAgent {} — Claude Code 式终端自主循环内核\n\n\
+        "NexusAgent {} — Claude Code 式终端自主循环内核 + WorkBuddy 式多形态工作台\n\n\
          usage: nexus-server <command> [options]\n\n\
          commands:\n  \
          (default) / repl               交互式终端（/exit /clear /compact /help）\n  \
          run --goal TEXT               单次自主循环（流式事件 + 验证证据）\n  \
+         mcp                           stdio MCP Server（JSON-RPC 2.0）\n  \
+         serve [--host H] [--port N]   本地 Web 任务工作台\n  \
+         desktop [--port N]            桌面壳（浏览器 App 模式）\n  \
+         sessions [--session ID]       任务工作台会话列表 / 状态\n  \
+         cancel --session ID           请求取消会话\n  \
+         approve --code CODE           批准待决审批\n  \
+         deny --code CODE              拒绝待决审批\n  \
          audit [--session ID] [--kind K] [--limit N]\n  \
          transcript --session ID [--limit N]\n  \
          clear --session ID            清空会话记录\n  \
@@ -707,9 +933,10 @@ pub fn usage() {
          common options:\n  \
          --workspace DIR --db PATH --config PATH --model NAME\n  \
          --privacy local|byok|cloud --approval on-high-risk|always|never\n  \
-         --gate tty|auto|deny --yes --verify \"CMD ARGS\" --verify-timeout SECS\n  \
-         --shell-allow \"cargo,python,git\" --max-tool-rounds N\n  \
-         --budget-tokens N --budget-cost-micros N --session ID --resume --json",
+         --gate tty|auto|deny|channel --yes --verify \"CMD ARGS\" --verify-timeout SECS\n  \
+         --shell-allow \"cargo,python,git\" --max-tool-rounds N --approval-timeout SECS\n  \
+         --budget-tokens N --budget-cost-micros N --session ID --resume --json\n  \
+         --no-open (serve/desktop) --code CODE --actor NAME --reason TEXT",
         crate::VERSION
     );
 }

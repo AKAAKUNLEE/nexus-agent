@@ -1,6 +1,6 @@
-//! 基于 `PRAGMA user_version` 的迁移执行器（阶段一：最小内核 schema v1）。
+//! 基于 `PRAGMA user_version` 的迁移执行器（阶段二：工作台会话 schema v2）。
 //!
-//! 只有四张表：键值状态、只追加审计账本、待决审批、终端会话记录。
+//! v1 四张最小内核表保持不变；v2 仅追加 `sessions` 工作台会话表。
 //! 所有建表 `IF NOT EXISTS` 保证幂等；`user_version` 在事务提交后回写。
 
 use rusqlite::Connection;
@@ -12,10 +12,16 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: SCHEMA_V1,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: SCHEMA_V1,
+    },
+    Migration {
+        version: 2,
+        sql: SCHEMA_V2,
+    },
+];
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS kv (
@@ -58,6 +64,20 @@ CREATE TABLE IF NOT EXISTS transcripts (
     ts_ms           INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_transcripts_session ON transcripts(session_id, seq);
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    id               TEXT PRIMARY KEY,
+    goal             TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    source           TEXT NOT NULL DEFAULT 'cli',
+    created_ms       INTEGER NOT NULL,
+    updated_ms       INTEGER NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    summary          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_ms DESC);
 "#;
 
 /// 读取当前 schema 版本。

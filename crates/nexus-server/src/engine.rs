@@ -1,7 +1,7 @@
-//! 阶段一装配：Store / Router / ToolHost / 审批门禁 → 唯一终端自主循环内核。
+//! 阶段二装配：Store / Router / ToolHost / 审批门禁 → 唯一终端自主循环内核。
 //!
-//! CLI 与后续形态共用同一 [`TerminalLoop`] 实例；壳层只负责参数解析与呈现，
-//! 不包含任何编排/调度逻辑。
+//! CLI、MCP、本地 Web 控制台与桌面壳共用同一 [`TerminalLoop`] 实例；
+//! 壳层只负责参数解析与呈现，不包含任何编排/调度逻辑。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +10,8 @@ use std::time::Duration;
 use nexus_model::{ModelConfig, PriceTable, Router};
 use nexus_protocol::{ApprovalPolicy, Budget, Privacy};
 use nexus_runtime::{
-    AUDIT_APPROVAL_DECISION, ApprovalGate, PolicyGate, RuntimeConfig, TerminalLoop, TtyGate,
+    AUDIT_APPROVAL_DECISION, ApprovalGate, ApprovalResponder, ChannelGate, PolicyGate,
+    RuntimeConfig, TerminalLoop, TtyGate,
 };
 use nexus_store::Store;
 use nexus_tools::{HostConfig, ToolHost};
@@ -36,6 +37,8 @@ pub enum GateChoice {
     AutoApprove,
     /// 一律拒绝（fail-safe 演练）。
     DenyAll,
+    /// 外部审批通道（MCP / Web 工作台 / 桌面壳共用 `ApprovalResponder`）。
+    Channel,
 }
 
 impl GateChoice {
@@ -44,6 +47,7 @@ impl GateChoice {
             "tty" => Some(Self::Tty),
             "auto" | "auto-approve" => Some(Self::AutoApprove),
             "deny" | "deny-all" => Some(Self::DenyAll),
+            "channel" => Some(Self::Channel),
             _ => None,
         }
     }
@@ -63,6 +67,7 @@ pub struct EngineOptions {
     pub max_tool_rounds: usize,
     pub max_context_chars: usize,
     pub verify_timeout: Duration,
+    pub approval_timeout: Duration,
 }
 
 impl EngineOptions {
@@ -94,6 +99,7 @@ impl EngineOptions {
             max_tool_rounds: 12,
             max_context_chars: 32_000,
             verify_timeout: Duration::from_secs(600),
+            approval_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -108,6 +114,8 @@ pub struct Engine {
     pub store: Arc<Store>,
     pub loop_kernel: TerminalLoop,
     pub options: EngineOptions,
+    /// `GateChoice::Channel` 时的外部审批应答句柄；其他模式为 `None`。
+    pub approval_responder: Option<Arc<ApprovalResponder>>,
 }
 
 impl Engine {
@@ -142,11 +150,17 @@ impl Engine {
             shell_whitelist: options.shell_whitelist.clone(),
             ..HostConfig::default()
         });
-        let gate: Arc<dyn ApprovalGate> = match options.gate {
-            GateChoice::Tty => Arc::new(TtyGate::new(Some(Arc::clone(&store)))),
-            GateChoice::AutoApprove => Arc::new(PolicyGate::auto_approve()),
-            GateChoice::DenyAll => Arc::new(PolicyGate::deny_all()),
-        };
+        let (gate, approval_responder): (Arc<dyn ApprovalGate>, Option<Arc<ApprovalResponder>>) =
+            match options.gate {
+                GateChoice::Tty => (Arc::new(TtyGate::new(Some(Arc::clone(&store)))), None),
+                GateChoice::AutoApprove => (Arc::new(PolicyGate::auto_approve()), None),
+                GateChoice::DenyAll => (Arc::new(PolicyGate::deny_all()), None),
+                GateChoice::Channel => {
+                    let (gate, responder) =
+                        ChannelGate::pair(options.approval_timeout, Some(Arc::clone(&store)));
+                    (gate, Some(Arc::new(responder)))
+                }
+            };
         let runtime_config = RuntimeConfig {
             workspace_root: options.workspace_root.clone(),
             max_tool_rounds: options.max_tool_rounds,
@@ -166,6 +180,38 @@ impl Engine {
             store,
             loop_kernel,
             options: options.clone(),
+            approval_responder,
+        })
+    }
+
+    /// 重启恢复：结清遗留的待决审批与运行中文书，均按 fail-safe 处理。
+    pub fn recover_pending(&self) -> (usize, usize) {
+        (self.recover_pending_approvals(), self.store.fail_interrupted_sessions(RECOVERY_REASON).unwrap_or(0))
+    }
+
+    /// 诊断视图（CLI / MCP / Web / 桌面壳共用）。
+    pub fn doctor(&self) -> serde_json::Value {
+        let config_ok = self.options.config_path.is_file();
+        let provider_ready = nexus_model::ModelConfig::load(&self.options.config_path).is_ok();
+        json!({
+            "version": crate::VERSION,
+            "protocol_version": nexus_protocol::PROTOCOL_VERSION,
+            "schema_version": self.store.user_version().unwrap_or(0),
+            "config_ok": config_ok,
+            "provider_ready": provider_ready,
+            "config_path": self.options.config_path,
+            "db_path": self.options.db_path,
+            "store_ok": self.store.journal_mode().is_ok(),
+            "privacy": self.options.privacy,
+            "workspace_root": self.options.workspace_root,
+            "shell_whitelist": self.options.shell_whitelist,
+            "approval_policy": self.options.approval_policy,
+            "gate": match self.options.gate {
+                GateChoice::Tty => "tty",
+                GateChoice::AutoApprove => "auto",
+                GateChoice::DenyAll => "deny",
+                GateChoice::Channel => "channel",
+            },
         })
     }
 
