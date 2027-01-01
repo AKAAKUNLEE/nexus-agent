@@ -496,6 +496,49 @@ impl Session {
                         .map_err(|e| e.to_string()),
                 )))
             }
+            "repo_map" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100) as usize;
+                let tenant = str_param(&args, "tenant_id").unwrap_or("").to_owned();
+                if let Some(root) = str_param(&args, "workspace") {
+                    let indexed = nexus_runtime::index_workspace(
+                        std::path::Path::new(root),
+                        &tenant,
+                    );
+                    if let Err(e) = self.store.save_repo_files(&indexed) {
+                        return Some(Outgoing::Frame(self.respond_tool(
+                            id,
+                            Err(e.to_string()),
+                        )));
+                    }
+                }
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_repo_files(str_param(&args, "tenant_id"), limit)
+                        .map(|files| json!({"count": files.len(), "files": files}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
+            "change_list" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_change_sets(
+                            str_param(&args, "task_code"),
+                            str_param(&args, "tenant_id"),
+                            limit,
+                        )
+                        .map(|changes| json!({"count": changes.len(), "changes": changes}))
+                        .map_err(|e| e.to_string()),
+                )))
+            }
             other => Some(Outgoing::Frame(error_response(
                 id,
                 -32602,
@@ -1342,6 +1385,31 @@ pub fn mcp_tool_specs() -> Vec<Value> {
         json!({
             "name": "candidate_list",
             "description": "查询多候选计划博弈账本（各策略候选 DAG、评分、选择理由与是否中标）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_code": { "type": "string" },
+                    "tenant_id": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        // --- M13 代码库索引与变更集账本 ---
+        json!({
+            "name": "repo_map",
+            "description": "查询或建立本地确定性 RepoMap 索引（文件符号、导入与内容指纹；传入 workspace 时先索引）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "可选：本地工作区路径，传入时先只读索引再落账" },
+                    "tenant_id": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "change_list",
+            "description": "查询变更影响分析与增量验证计划账本（改动/影响文件与定向验证命令建议）",
             "inputSchema": {
                 "type": "object",
                 "properties": {

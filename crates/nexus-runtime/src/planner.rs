@@ -63,6 +63,8 @@ pub struct AdaptiveOptions {
     pub evidence_critique: bool,
     /// 是否对研发类目标启用「需求→设计→编码→测试→验收」闭环候选（M12 Coding Agent）。
     pub coding_loop: bool,
+    /// 是否为研发类目标建立本地 RepoMap、变更影响与定向验证计划（M13）。
+    pub repo_context: bool,
     /// 自动写入记忆的作用域：`global` / `tenant` / `task`。
     pub memory_scope: String,
     /// 可选的基础任务码（服务侧需预先登记租户归属时传入）。
@@ -92,6 +94,7 @@ impl Default for AdaptiveOptions {
             tournament_plans: true,
             evidence_critique: true,
             coding_loop: true,
+            repo_context: true,
             memory_scope: "global".to_owned(),
             base_code: None,
             tenant_id: String::new(),

@@ -184,6 +184,9 @@ fn tools_list_exposes_console_tool_surface() {
             "case_list",
             // M12 候选计划评估账本
             "candidate_list",
+            // M13 代码库索引与变更集账本
+            "repo_map",
+            "change_list",
             // T8 控制台工具面
             "tasks",
             "task_cancel",
@@ -1028,7 +1031,7 @@ fn degraded_session_serves_protocol_and_rejects_tasks() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
     )
     .expect("resp");
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 25);
 
     // 任务类工具明确回绝并带上原因（同步，不派发 worker）。
     for (id, name, args) in [
@@ -1082,4 +1085,59 @@ fn m12_candidate_list_tool_returns_ledger() {
     assert_eq!(data["candidates"][0]["id"], "cand-mcp-1");
     assert_eq!(data["candidates"][0]["strategy"], "coding");
     assert_eq!(data["candidates"][0]["selected"], true);
+}
+
+#[test]
+fn m13_repo_map_and_change_list_tools_return_ledgers() {
+    let server = MockServer::start(scripted(vec![]));
+    let ws = TempWorkspace::new("mcp-repo-map");
+    let root = ws.root.join("sample");
+    std::fs::create_dir_all(&root).expect("mkdir sample");
+    std::fs::write(
+        root.join("lib.rs"),
+        "pub fn index_repo() {}\n",
+    )
+    .expect("write fixture");
+    let (session, _frames, _decisions, store) =
+        harness(&server.url, Arc::new(PolicyGate::deny_all()), &ws);
+    store
+        .save_change_set(&nexus_store::ChangeSetInput {
+            id: "cs-mcp-1".into(),
+            task_code: "T-MCP".into(),
+            round: 1,
+            files: vec!["sample/lib.rs".into()],
+            impact: vec!["sample/main.rs".into()],
+            verification: vec!["cargo test -p nexus-runtime".into()],
+            status: "completed".into(),
+            tenant_id: String::new(),
+        })
+        .expect("save change set");
+
+    let resp = send(
+        &session,
+        &call(
+            78,
+            "repo_map",
+            json!({"workspace": ws.root.to_string_lossy(), "limit": 20}),
+        ),
+    )
+    .expect("response");
+    let data = payload_of(&resp);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["files"][0]["path"], "sample/lib.rs");
+    assert_eq!(data["files"][0]["symbols"][0], "index_repo");
+
+    let resp = send(
+        &session,
+        &call(79, "change_list", json!({"task_code": "T-MCP", "limit": 10})),
+    )
+    .expect("response");
+    let data = payload_of(&resp);
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["changes"][0]["id"], "cs-mcp-1");
+    assert_eq!(data["changes"][0]["status"], "completed");
+    assert_eq!(
+        data["changes"][0]["verification"][0],
+        "cargo test -p nexus-runtime"
+    );
 }

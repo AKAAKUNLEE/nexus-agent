@@ -8,12 +8,14 @@
 pub mod approval;
 pub mod budget;
 pub mod clarify;
+pub mod codemap;
 pub mod coding;
 pub mod config;
 pub mod context;
 pub mod critique;
 pub mod error;
 pub mod executor;
+pub mod impact;
 pub mod planner;
 pub mod preflight;
 pub mod roles;
@@ -31,9 +33,11 @@ pub use approval::{
 };
 pub use budget::{AUDIT_BUDGET_EXCEEDED, BudgetCheck, BudgetLedger};
 pub use clarify::{Clarification, analyze as clarify_goal, assumptions_brief};
+pub use codemap::{context_summary, index_workspace, paths_in_text};
 pub use coding::{CODING_PHASES, coding_dag, has_verification_phase, is_coding_goal};
 pub use config::RuntimeConfig;
 pub use critique::{AUDIT_EVIDENCE_CRITIQUE, Critique, check as critique_evidence};
+pub use impact::{ImpactReport, analyze as analyze_impact, change_set_id, select_changed_files};
 pub use error::{Result, RuntimeError};
 pub use executor::{RuntimeExecutor, TaskContext};
 pub use roles::{RiskLevel, RolePolicy, RoleTable, risk_of};

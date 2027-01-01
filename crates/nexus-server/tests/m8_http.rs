@@ -14,9 +14,9 @@ use common::{MockResponse, MockServer, TempWorkspace, write_config};
 use nexus_server::engine::EngineOptions;
 use nexus_server::serve::{ServeOptions, spawn};
 use nexus_store::{
-    AgentCaseInput, AgentFeedbackInput, CASE_OUTCOME_SUCCESS, CASE_SCOPE_TENANT,
+    AgentCaseInput, AgentFeedbackInput, CASE_OUTCOME_SUCCESS, CASE_SCOPE_TENANT, ChangeSetInput,
     FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, MEMORY_SCOPE_TENANT, PlanCandidateInput,
-    ROLE_MEMBER, ROLE_OWNER, Store,
+    ROLE_MEMBER, ROLE_OWNER, RepoFileInput, Store,
 };
 use serde_json::{Value, json};
 
@@ -451,5 +451,74 @@ fn m12_http_candidate_ledger_tenant_isolation() {
         .iter()
         .all(|c| c["task_code"] == "task-a"));
     let (status, _) = http(port, "GET", "/api/candidates", None, None);
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn m13_http_repo_map_and_changes_tenant_isolation() {
+    let (_ws, db, port, _model) = setup("m13-http");
+    let owner_a = token_for(&db, "Acme", ROLE_OWNER);
+    let owner_b = token_for(&db, "Beta", ROLE_OWNER);
+    let store = Store::open(&db).unwrap();
+    let tenants = store.list_tenants().unwrap();
+    let id_a = tenants.iter().find(|t| t.name == "Acme").unwrap().id.clone();
+    let id_b = tenants.iter().find(|t| t.name == "Beta").unwrap().id.clone();
+    for (tenant_id, suffix) in [(&id_a, "a"), (&id_b, "b")] {
+        store
+            .save_repo_files(&[RepoFileInput {
+                path: format!("src/{suffix}.rs"),
+                language: "rust".into(),
+                symbols: vec![format!("fn_{suffix}")],
+                imports: vec!["crate/common".into()],
+                hash: "deadbeef".into(),
+                lines: 12,
+                tenant_id: tenant_id.clone(),
+            }])
+            .unwrap();
+        store
+            .save_change_set(&ChangeSetInput {
+                id: format!("cs-{suffix}"),
+                task_code: format!("task-{suffix}"),
+                round: 1,
+                files: vec![format!("src/{suffix}.rs")],
+                impact: vec!["src/main.rs".into()],
+                verification: vec!["cargo test -p nexus-runtime".into()],
+                status: "completed".into(),
+                tenant_id: tenant_id.clone(),
+            })
+            .unwrap();
+    }
+
+    let (status, map_a) = http(port, "GET", "/api/repo-map?limit=50", Some(&owner_a), None);
+    assert_eq!(status, 200, "body={map_a}");
+    assert_eq!(map_a["count"], 1);
+    assert_eq!(map_a["files"][0]["path"], "src/a.rs");
+    let (_, map_b) = http(port, "GET", "/api/repo-map?limit=50", Some(&owner_b), None);
+    assert_eq!(map_b["files"][0]["path"], "src/b.rs");
+
+    let (status, changes_a) = http(port, "GET", "/api/changes?limit=50", Some(&owner_a), None);
+    assert_eq!(status, 200, "body={changes_a}");
+    assert_eq!(changes_a["count"], 1);
+    assert_eq!(changes_a["changes"][0]["id"], "cs-a");
+    let (_, filtered) = http(
+        port,
+        "GET",
+        "/api/changes?code=task-a",
+        Some(&owner_a),
+        None,
+    );
+    assert_eq!(filtered["count"], 1);
+    let (_, empty) = http(
+        port,
+        "GET",
+        "/api/changes?code=task-b",
+        Some(&owner_a),
+        None,
+    );
+    assert_eq!(empty["count"], 0);
+
+    let (status, _) = http(port, "GET", "/api/repo-map", None, None);
+    assert_eq!(status, 401);
+    let (status, _) = http(port, "GET", "/api/changes", None, None);
     assert_eq!(status, 401);
 }

@@ -1016,6 +1016,8 @@ impl Server {
             ("GET", "/api/feedback") => self.api_feedback_list(stream, req, principal),
             ("GET", "/api/cases") => self.api_cases_list(stream, req, principal),
             ("GET", "/api/candidates") => self.api_candidates_list(stream, req, principal),
+            ("GET", "/api/repo-map") => self.api_repo_map(stream, req, principal),
+            ("GET", "/api/changes") => self.api_changes_list(stream, req, principal),
             ("GET", "/api/usage") => {
                 if self.multi_tenant {
                     let value = match usage_summary_json_for_tenant(store, &principal.tenant_id) {
@@ -1741,6 +1743,42 @@ impl Server {
                 200,
                 &json!({"count": candidates.len(), "candidates": candidates}),
             ),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_repo_map(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100);
+        let tenant = self.multi_tenant.then_some(principal.tenant_id.as_str());
+        match self.store.list_repo_files(tenant, limit) {
+            Ok(files) => write_json(stream, 200, &json!({"count": files.len(), "files": files})),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_changes_list(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50);
+        let tenant = self.multi_tenant.then_some(principal.tenant_id.as_str());
+        match self.store.list_change_sets(req.query("code"), tenant, limit) {
+            Ok(changes) => {
+                write_json(stream, 200, &json!({"count": changes.len(), "changes": changes}))
+            }
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }

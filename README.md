@@ -25,6 +25,7 @@
 - **经验加权与工具参数预判（M10，schema v11）**：按轮次成败反向升降记忆/技能/模板权重并落 `agent_feedback` 账本；工具调用前依据 `ToolSpec` JSON Schema 与路径/URL 语义预判参数有效性，拦截无效调用并回喂模型自纠错；连续两轮反思质量停滞时提前停止重规划（只收缩、不扩张轮次）。权限位、审批门禁、隐私链与租户隔离不变。
 - **案例推理与主动澄清（M11，schema v12）**：沉淀目标级成功/失败案例（澄清问题、显式假设、DAG 结构模式与教训）并按相似度与反馈权重复用；对指代不明、形容词无量化标准或缺少交付物的目标生成澄清问题与保守假设，写入 `adaptive.clarify` 审计并注入子任务上下文。案例权重同步接入 `agent_feedback`，案例复用仍走协议校验、计划审批、角色权限位、工具门禁与隐私链。
 - **Coding Agent 闭环与多候选计划博弈（M12，schema v13）**：对齐 WorkBuddy Code / Claude Code 式智能编码智能体形态，研发类目标默认走「需求→设计→编码→测试→验收」五阶段闭环（`requirements/design/implement/verify/review`），测试失败/构建失败等未决证据触发有界自批评与复核返工（`adaptive.critique`）；规划器按 coding/template/llm/baseline/lean 多策略生成候选 DAG，结合目标性质、已审批模板与历史案例结构确定性打分择优，候选、评分与理由落 `agent_plan_candidates` 并写 `adaptive.plan_select` / `adaptive.coding_loop` 审计。所有候选仍完整经过协议校验、计划审批、角色权限位、工具门禁与隐私链。
+- **代码库索引、变更影响与增量验证计划（M13，schema v14）**：研发类目标开始时对本地工作区建立只读确定性 RepoMap（Rust/TS/JS/Python 符号、导入与 FNV-1a 内容指纹，跳过 `.git`/`target`/`node_modules`/`dist` 与二进制），落 `agent_repo_files` 并写 `adaptive.repo_map` 审计；按目标涉及的改动文件基于导入/符号反向依赖图计算两跳内有界影响面与定向验证命令建议（如 `cargo test -p <crate>`），落 `agent_change_sets`（`planned`→`completed`/`failed`）、写 `adaptive.coding_context` 审计并注入模型上下文。索引与建议全程只读、不出网、不自动执行命令，权限位/审批门禁/路径沙箱/隐私链与租户隔离不变。
 
 ## 形态与状态
 
@@ -60,7 +61,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 产物：
 
-- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.13.0_x64-setup.exe`
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.14.0_x64-setup.exe`
 - `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
 
 ## 快速使用
@@ -80,13 +81,15 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 .\nexus-server.exe restore --from snapshot.db [--db Data\nexus.db]
 .\nexus-server.exe gc --older-than-days 30 --dry-run [--include-audit] [--include-billing] [--db Data\nexus.db]
 .\nexus-server.exe doctor [--db Data\nexus.db] [--config Config\model.toml] [--json]
+.\nexus-server.exe codemap [--workspace DIR] [--tenant T] [--limit N] [--db PATH]
+.\nexus-server.exe changes [--code TASK] [--tenant T] [--limit N] [--db PATH]
 ```
 
 `run` 的 RESULT-BLOCK JSON 走 stdout，执行摘要与审批提示走 stderr；退出码 `0` 成功、`1` 任务未完成、`2` 用法/任务卡非法。`--yes` 自动放行审批（actor=`policy`），默认从 stdin 读一行确认，EOF/空行一律拒绝（fail-safe）。`doctor` 输出单行 JSON 巡检报告，退出码 `0`=正常、`1`=警告、`2`=错误。
 
 ### MCP Server（stdio JSON-RPC 2.0）
 
-`nexus-server --mcp` 或 `nexus-server mcp`。提供 23 个工具：核心 `task_run`、`task_resume`、`task_status`、`audit_query`、`tools_list`；自适应与认知 `adaptive_run`、`memory_search`、`memory_save`、`skills_list`、`skill_enable`、`replans_list`、`reflections_list`、`templates_list`、`template_enable`、`feedback_list`、`case_list`、`candidate_list`；控制台 `tasks`、`task_cancel`、`approvals_pending`、`usage_summary`、`config_get`、`config_set`；另有 `approval/respond {code, approved, reason?}` 与上行通知 `notifications/approval_request`。`tools/call` 结果为 `{content:[{type:"text",text:"<JSON>"}], isError}`，需对 `text` 二次解析。
+`nexus-server --mcp` 或 `nexus-server mcp`。提供 25 个工具：核心 `task_run`、`task_resume`、`task_status`、`audit_query`、`tools_list`；自适应与认知 `adaptive_run`、`memory_search`、`memory_save`、`skills_list`、`skill_enable`、`replans_list`、`reflections_list`、`templates_list`、`template_enable`、`feedback_list`、`case_list`、`candidate_list`、`repo_map`、`change_list`；控制台 `tasks`、`task_cancel`、`approvals_pending`、`usage_summary`、`config_get`、`config_set`；另有 `approval/respond {code, approved, reason?}` 与上行通知 `notifications/approval_request`。`tools/call` 结果为 `{content:[{type:"text",text:"<JSON>"}], isError}`，需对 `text` 二次解析。
 
 ### 本地 Web 服务 / 云端服务
 

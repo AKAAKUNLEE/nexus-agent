@@ -65,6 +65,8 @@ pub fn dispatch(args: &[String]) -> i32 {
         "feedback" => cmd_feedback(&parsed),
         "cases" => cmd_cases(&parsed),
         "candidates" => cmd_candidates(&parsed),
+        "codemap" => cmd_codemap(&parsed),
+        "changes" => cmd_changes(&parsed),
         other => {
             eprintln!("unknown command: {other}");
             usage();
@@ -957,6 +959,64 @@ fn cmd_candidates(parsed: &Parsed) -> i32 {
     }
 }
 
+fn cmd_codemap(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let limit = parsed
+        .value("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100);
+    if let Some(root) = parsed.value("workspace") {
+        let indexed = nexus_runtime::index_workspace(
+            std::path::Path::new(root),
+            parsed.value("tenant").unwrap_or(""),
+        );
+        if let Err(e) = store.save_repo_files(&indexed) {
+            eprintln!("codemap index: {e}");
+            return 1;
+        }
+    }
+    match store.list_repo_files(parsed.value("tenant"), limit) {
+        Ok(files) => {
+            print_json(&json!({"count": files.len(), "files": files}));
+            0
+        }
+        Err(e) => {
+            eprintln!("codemap: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_changes(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let limit = parsed
+        .value("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    match store.list_change_sets(parsed.value("code"), parsed.value("tenant"), limit) {
+        Ok(changes) => {
+            print_json(&json!({"count": changes.len(), "changes": changes}));
+            0
+        }
+        Err(e) => {
+            eprintln!("changes: {e}");
+            1
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
@@ -992,6 +1052,8 @@ pub fn usage() {
          feedback [--type T] [--target ID] [--tenant T] [--limit N]  print experience feedback ledger\n  \
          cases [--outcome S] [--tenant T] [--limit N]  print case reasoning ledger\n  \
          candidates [--code TASK] [--tenant T] [--limit N]  print plan candidate tournament ledger\n  \
+         codemap [--workspace DIR] [--tenant T] [--limit N]  index/list local RepoMap ledger\n  \
+         changes [--code TASK] [--tenant T] [--limit N]  print change impact & verification plans\n  \
          --version | -h               print version / this help"
     );
 }

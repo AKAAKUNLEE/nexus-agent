@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn feedback_adjusts_scores_and_clamps() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 13);
+        assert_eq!(store.user_version().expect("version"), 14);
         store
             .save_agent_memory(AgentMemoryInput {
                 id: "m1".into(),

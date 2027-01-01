@@ -65,6 +65,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 13,
         sql: SCHEMA_V13,
     },
+    Migration {
+        version: 14,
+        sql: SCHEMA_V14,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -513,6 +517,36 @@ CREATE TABLE IF NOT EXISTS agent_plan_candidates (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_plan_candidates_task ON agent_plan_candidates(task_code, round);
 CREATE INDEX IF NOT EXISTS idx_agent_plan_candidates_tenant ON agent_plan_candidates(tenant_id, created_ms);
+"#;
+
+/// M13 代码库上下文与变更集账本：确定性索引文件符号/导入，按改动追踪影响面与验证计划。
+/// 仅记录本地只读分析结果与计划，文件写入与命令执行仍受沙箱与审批门禁约束。
+const SCHEMA_V14: &str = r#"
+CREATE TABLE IF NOT EXISTS agent_repo_files (
+    path         TEXT PRIMARY KEY,
+    language     TEXT NOT NULL DEFAULT '',
+    symbols_json TEXT NOT NULL DEFAULT '[]',
+    imports_json TEXT NOT NULL DEFAULT '[]',
+    hash         TEXT NOT NULL DEFAULT '',
+    lines        INTEGER NOT NULL DEFAULT 0,
+    tenant_id    TEXT NOT NULL DEFAULT '',
+    updated_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_repo_files_tenant ON agent_repo_files(tenant_id, updated_ms);
+
+CREATE TABLE IF NOT EXISTS agent_change_sets (
+    id                TEXT PRIMARY KEY,
+    task_code         TEXT NOT NULL,
+    round             INTEGER NOT NULL,
+    files_json        TEXT NOT NULL DEFAULT '[]',
+    impact_json       TEXT NOT NULL DEFAULT '[]',
+    verification_json TEXT NOT NULL DEFAULT '[]',
+    status            TEXT NOT NULL DEFAULT 'planned',
+    tenant_id         TEXT NOT NULL DEFAULT '',
+    created_ms        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_change_sets_task ON agent_change_sets(task_code, round);
+CREATE INDEX IF NOT EXISTS idx_agent_change_sets_tenant ON agent_change_sets(tenant_id, created_ms);
 "#;
 
 /// 读取当前 schema 版本。

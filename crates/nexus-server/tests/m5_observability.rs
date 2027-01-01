@@ -151,7 +151,7 @@ fn metrics_endpoint_auth_and_request_tracing() {
     assert!(auto_rid.starts_with("req_"), "rid={auto_rid}");
     assert!(header(&headers, "content-type").unwrap().contains("version=0.0.4"));
     for metric in [
-        "nexus_server_info{service=\"cloud\",schema_version=\"13\"} 1",
+        "nexus_server_info{service=\"cloud\",schema_version=\"14\"} 1",
         "nexus_server_uptime_ms",
         "nexus_server_requests_total",
         "nexus_server_requests_limited_total",

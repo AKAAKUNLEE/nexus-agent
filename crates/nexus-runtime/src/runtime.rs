@@ -21,7 +21,8 @@ use nexus_protocol::{
 };
 use nexus_store::{
     AgentCase, AgentExperienceInput, AgentFeedback, AgentMemory, AgentPlanTemplate,
-    AgentReflection, AgentReplan, AgentSkill, OUTCOME_FAILURE, PlanCandidate, Store,
+    AgentReflection, AgentReplan, AgentSkill, ChangeSet, ChangeSetInput, OUTCOME_FAILURE,
+    PlanCandidate, RepoFile, Store,
 };
 use nexus_tools::ToolHost;
 use serde_json::{Value, json};
@@ -32,10 +33,12 @@ use crate::approval::{
 };
 use crate::budget::BudgetLedger;
 use crate::clarify::{Clarification, analyze as clarify_goal, assumptions_brief};
+use crate::codemap::context_summary;
 use crate::config::RuntimeConfig;
 use crate::critique::{AUDIT_EVIDENCE_CRITIQUE, check as critique_evidence};
 use crate::error::{Result, RuntimeError};
 use crate::executor::{RuntimeExecutor, TaskContext};
+use crate::impact::{analyze as analyze_impact, change_set_id, select_changed_files};
 use crate::planner::{
     AdaptiveOptions, DynamicPlanner, RepairDiagnosis, apply_round_feedback, distill_agent_case,
     distill_plan_template, failure_diagnosis, record_success_learning, review_rejected, short_hash,
@@ -80,6 +83,8 @@ pub struct AdaptiveOutcome {
     pub candidates: Vec<PlanCandidate>,
     /// 假设-证据自批评检出的未决缺口（M12）。
     pub critique_gaps: Vec<String>,
+    /// 本轮代码库上下文与变更影响/验证计划账本（M13）。
+    pub change_sets: Vec<ChangeSet>,
 }
 
 /// 运行结果：调度报告 + 任务级 RESULT-BLOCK + 计划审批决定。
@@ -198,6 +203,36 @@ impl Runtime {
         let mut cases_distilled = Vec::new();
         let mut candidates = Vec::new();
         let mut critique_gaps = Vec::new();
+        let mut change_sets = Vec::new();
+        let wants_coding = options.coding_loop && crate::coding::is_coding_goal(goal);
+        // M13：仅对研发类目标建立本地 RepoMap 并注入项目上下文（只读、无外网）。
+        let repo_files: Vec<RepoFile> = if options.repo_context && wants_coding {
+            let indexed = crate::codemap::index_workspace(&self.config.workspace_root, &options.tenant_id);
+            let count = indexed.len();
+            let saved = self
+                .store
+                .save_repo_files(&indexed)
+                .unwrap_or_default();
+            let _ = self.store.append_audit(
+                "adaptive.repo_map",
+                Some(&base_code),
+                None,
+                Some("planner"),
+                &json!({
+                    "root": self.config.workspace_root.to_string_lossy(),
+                    "files": count,
+                    "indexed": saved.len(),
+                }),
+            );
+            saved
+        } else {
+            Vec::new()
+        };
+        let repo_brief = if repo_files.is_empty() {
+            String::new()
+        } else {
+            format!("[代码库 RepoMap]\n{}\n", context_summary(&repo_files, 1800))
+        };
         let clarifications = if options.clarify_goals {
             clarify_goal(goal)
         } else {
@@ -277,7 +312,58 @@ impl Runtime {
                     }),
                 );
             }
-            let brief = format!("{assumption_text}{}", hints.brief(1200));
+            let mut round_impact: Option<crate::impact::ImpactReport> = None;
+            if wants_coding && !repo_files.is_empty() {
+                let target_files = select_changed_files(&repo_files, goal, 3);
+                let impact = analyze_impact(&repo_files, &target_files);
+                if !impact.changed.is_empty() {
+                    let id = change_set_id(&code, round as i64, &impact.changed);
+                    if let Ok(saved) = self.store.save_change_set(&ChangeSetInput {
+                        id: id.clone(),
+                        task_code: code.clone(),
+                        round: round as i64,
+                        files: impact.changed.clone(),
+                        impact: impact.impacted.clone(),
+                        verification: impact.verification.clone(),
+                        status: "planned".to_owned(),
+                        tenant_id: options.tenant_id.clone(),
+                    }) {
+                        change_sets.push(saved);
+                    }
+                    let _ = self.store.append_audit(
+                        "adaptive.coding_context",
+                        Some(&code),
+                        None,
+                        Some("planner"),
+                        &json!({
+                            "round": round,
+                            "change_set": id,
+                            "changed": impact.changed,
+                            "impacted": impact.impacted,
+                            "verification": impact.verification,
+                            "reasons": impact.reasons,
+                        }),
+                    );
+                    round_impact = Some(impact);
+                }
+            }
+            let verification_brief = round_impact.as_ref().map(|r| {
+                let impacted = if r.impacted.is_empty() {
+                    "-".to_owned()
+                } else {
+                    r.impacted.join(", ")
+                };
+                let verification = if r.verification.is_empty() {
+                    "-".to_owned()
+                } else {
+                    r.verification.join(" ; ")
+                };
+                format!(
+                    "[变更影响与验证计划]\n改动: {}\n影响: {impacted}\n优先验证: {verification}\n",
+                    r.changed.join(", "),
+                )
+            }).unwrap_or_default();
+            let brief = format!("{assumption_text}{repo_brief}{verification_brief}{}", hints.brief(1200));
             let mut diagnosis_text = diagnosis
                 .as_ref()
                 .map(|d| format!("{}: {}", d.trigger, d.reason));
@@ -324,6 +410,27 @@ impl Runtime {
             } else {
                 None
             };
+            if let Some(ref impact) = round_impact {
+                let id = change_set_id(&code, round as i64, &impact.changed);
+                let status = if run_status == ResultStatus::Done && review_rejection.is_none() {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                if let Ok(updated) = self.store.save_change_set(&ChangeSetInput {
+                    id: id.clone(),
+                    task_code: code.clone(),
+                    round: round as i64,
+                    files: impact.changed.clone(),
+                    impact: impact.impacted.clone(),
+                    verification: impact.verification.clone(),
+                    status: status.to_owned(),
+                    tenant_id: options.tenant_id.clone(),
+                }) && let Some(entry) = change_sets.iter_mut().find(|c| c.id == id)
+                {
+                    *entry = updated;
+                }
+            }
             let tool_corrections = self
                 .store
                 .query_audit(Some(&code), Some("tool.self_correct"), 500)
@@ -437,7 +544,8 @@ impl Runtime {
                     clarifications,
                     cases_distilled,
                     candidates: candidates.clone(),
-                    critique_gaps: critique_gaps.clone(),
+critique_gaps: critique_gaps.clone(),
+change_sets: change_sets.clone(),
                 });
             }
 
@@ -525,7 +633,8 @@ impl Runtime {
                             clarifications,
                             cases_distilled,
                             candidates: candidates.clone(),
-                            critique_gaps: critique_gaps.clone(),
+        critique_gaps: critique_gaps.clone(),
+        change_sets: change_sets.clone(),
                         });
                     }
                     Some(rejection) if review_rounds < options.max_review_rounds => {
@@ -571,7 +680,8 @@ impl Runtime {
                             clarifications,
                             cases_distilled,
                             candidates: candidates.clone(),
-                            critique_gaps: critique_gaps.clone(),
+        critique_gaps: critique_gaps.clone(),
+        change_sets: change_sets.clone(),
                         });
                     }
                 }
@@ -622,6 +732,7 @@ impl Runtime {
             cases_distilled,
             candidates: candidates.clone(),
             critique_gaps: critique_gaps.clone(),
+            change_sets: change_sets.clone(),
         })
     }
 

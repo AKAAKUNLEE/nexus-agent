@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn memory_crud_search_and_hits() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 13);
+        assert_eq!(store.user_version().expect("version"), 14);
         store
             .save_agent_memory(mem("m1", "SQLite 备份", "先 WAL 检查点再在线备份", &["sqlite", "backup"], MEMORY_SCOPE_GLOBAL, ""))
             .expect("save");

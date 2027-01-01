@@ -307,3 +307,16 @@ CLI：`nexus-server cases [--outcome S] [--tenant T] [--limit N]`；MCP：`case_
 | `/api/candidates` | GET | 查询候选计划评估账本（`code`、`limit`；多租户按当前租户过滤） |
 
 CLI：`nexus-server candidates [--code TASK] [--tenant T] [--limit N]`；MCP：`candidate_list`（工具面共 23 个）。`nexus-server doctor` 新增 `agent_plan_candidates` 检查（候选总数与选中 coding 闭环数）。
+
+### 代码库索引、变更影响与增量验证计划（M13，schema v14）
+
+- **Schema v14**：新增 `agent_repo_files`（`path`、`language`、`symbols_json`、`imports_json`、`hash`、`lines`、`tenant_id`、`updated_ms`，主键 `path`）与 `agent_change_sets`（`id`、`task_code`、`round`、`files_json`、`impact_json`、`verification_json`、`status`、`tenant_id`、`created_ms`），均幂等 upsert。
+- **确定性 RepoMap**：`codemap::index_workspace` 只读扫描工作区中 Rust/TypeScript/JavaScript/Python 源码，提取声明符号与导入路径，计算 FNV-1a 64-bit 内容指纹；跳过 `.git`/`target`/`node_modules`/`dist`/`build` 等构建目录、隐藏目录、符号链接与二进制文件，上限 400 文件。研发类目标执行前写 `adaptive.repo_map` 审计，并把紧凑项目摘要注入模型上下文。
+- **变更影响与增量验证**：`impact::select_changed_files` 从目标文本提取工作区相对路径（优先）或 ASCII 关键词/符号匹配改动文件；`impact::analyze` 基于导入/符号反向依赖图做两跳内有界影响传播，`verification_commands` 按受影响 crate/前端生成定向验证命令建议（如 `cargo test -p <crate>`、`npm.cmd run --prefix apps/web build`）。每轮落 `agent_change_sets`（`planned`→`completed`/`failed`）、写 `adaptive.coding_context` 审计并注入 `[变更影响与验证计划]`。只产出分析与建议，不自动写文件或执行命令；权限位、审批门禁、路径沙箱、隐私链与租户隔离不变。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/repo-map` | GET | 查询本地 RepoMap 文件索引（`limit`；多租户按当前租户过滤） |
+| `/api/changes` | GET | 查询变更影响与定向验证计划账本（`code`、`limit`；多租户按当前租户过滤） |
+
+CLI：`nexus-server codemap [--workspace DIR] [--tenant T] [--limit N]`、`nexus-server changes [--code TASK] [--tenant T] [--limit N]`；MCP：`repo_map`、`change_list`（工具面共 25 个）。`nexus-server doctor` 新增 `agent_repo_files`、`agent_change_sets` 检查（期望 schema v14）。

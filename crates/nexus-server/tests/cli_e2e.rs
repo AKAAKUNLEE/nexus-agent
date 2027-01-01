@@ -464,3 +464,53 @@ fn candidates_command_prints_plan_candidate_ledger() {
     assert_eq!(value["candidates"][0]["id"], "cand-cli-1");
     assert_eq!(value["candidates"][0]["selected"], true);
 }
+
+#[test]
+fn codemap_and_changes_commands_print_ledgers() {
+    let ws = TempWorkspace::new("cli-codemap");
+    let db = ws.root.join("nexus.db");
+    let root = ws.root.join("repo");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("lib.rs"), "pub fn index_repo() {}\n").unwrap();
+    {
+        let store = nexus_store::Store::open(&db).unwrap();
+        store
+            .save_change_set(&nexus_store::ChangeSetInput {
+                id: "cs-cli-1".into(),
+                task_code: "T-CLI".into(),
+                round: 1,
+                files: vec!["src/lib.rs".into()],
+                impact: vec!["src/main.rs".into()],
+                verification: vec!["cargo test -p nexus-runtime".into()],
+                status: "completed".into(),
+                tenant_id: String::new(),
+            })
+            .unwrap();
+    }
+    let out = kernel()
+        .args([
+            "codemap",
+            "--db",
+            db.to_str().unwrap(),
+            "--workspace",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn codemap");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let value = json_of(&out);
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["files"][0]["path"], "src/lib.rs");
+    assert_eq!(value["files"][0]["symbols"][0], "index_repo");
+
+    let out = kernel()
+        .args(["changes", "--db", db.to_str().unwrap(), "--code", "T-CLI"])
+        .output()
+        .expect("spawn changes");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let value = json_of(&out);
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["changes"][0]["id"], "cs-cli-1");
+    assert_eq!(value["changes"][0]["status"], "completed");
+}

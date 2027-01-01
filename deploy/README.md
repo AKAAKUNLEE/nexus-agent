@@ -73,3 +73,7 @@ M12 起 `doctor` 额外检查 `agent_plan_candidates`（候选总数与选中 co
 `GET /api/candidates` 与 `nexus-server candidates` 查询多策略候选 DAG、评分与选择理由；
 研发类目标默认走五阶段闭环并写 `adaptive.coding_loop`，未决证据写 `adaptive.critique` 并触发有界复核返工。
 
+M13 起 `doctor` 额外检查 `agent_repo_files` 与 `agent_change_sets`，期望 schema v14。
+`GET /api/repo-map` 与 `nexus-server codemap [--workspace DIR]` 查询本地只读 RepoMap 索引；
+`GET /api/changes` 与 `nexus-server changes` 查询变更影响面与定向验证命令建议，索引与建议均不自动执行写文件或命令。
+
