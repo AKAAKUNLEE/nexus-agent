@@ -53,6 +53,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 10,
         sql: SCHEMA_V10,
     },
+    Migration {
+        version: 11,
+        sql: SCHEMA_V11,
+    },
 ];
 
 const SCHEMA_V1: &str = r#"
@@ -431,6 +435,31 @@ CREATE TABLE IF NOT EXISTS agent_plan_templates (
     updated_ms     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_agent_templates_scope ON agent_plan_templates(scope, tenant_id, updated_ms);
+"#;
+
+/// M10 经验加权与反馈账本：
+/// - `agent_feedback` 记录每轮任务结果对记忆/技能/计划模板的权重调整，
+///   用于审计与排名回溯，按 `tenant_id` 隔离多租户数据；
+/// - 为 `agent_skills` / `agent_plan_templates` 追加 `score` 列（默认 1.0），
+///   使检索排名能按成功/失败反馈动态升降，但不改变审批与权限门禁。
+const SCHEMA_V11: &str = r#"
+ALTER TABLE agent_skills ADD COLUMN score REAL NOT NULL DEFAULT 1.0;
+ALTER TABLE agent_plan_templates ADD COLUMN score REAL NOT NULL DEFAULT 1.0;
+CREATE TABLE IF NOT EXISTS agent_feedback (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_code   TEXT NOT NULL,
+    round       INTEGER NOT NULL,
+    tenant_id   TEXT NOT NULL DEFAULT '',
+    target_type TEXT NOT NULL,
+    target_id   TEXT NOT NULL,
+    outcome     TEXT NOT NULL,
+    delta       REAL NOT NULL DEFAULT 0.0,
+    reason      TEXT NOT NULL DEFAULT '',
+    created_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_feedback_target ON agent_feedback(target_type, target_id, seq);
+CREATE INDEX IF NOT EXISTS idx_agent_feedback_tenant ON agent_feedback(tenant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_agent_feedback_task ON agent_feedback(task_code, round);
 "#;
 
 /// 读取当前 schema 版本。

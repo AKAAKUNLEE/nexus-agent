@@ -178,7 +178,7 @@ Schema v5 新增 `subscriptions(tenant_id, plan, status, price_micros_per_month,
 - **订阅到期自动结算**：`Store::settle_due_subscriptions(now)` 在单事务内扫描 `current_period_end_ms <= now` 的试用/活跃订阅与已标记期末取消的欠费订阅：试用/活跃到期写 `trial_expired` / `renewal_due` 并将状态置 `past_due`（保留订阅档位、生效套餐降级 `free`），期末取消到期写 `canceled` 并清取消标记；幂等，重复调用不重复写事件。触发点：服务启动即结算、请求节流（60s，CAS 防并发）、显式 `POST /api/admin/subscriptions/settle`（仅 owner，返回 `{ok, settled, events}`）。
 - **账单 CSV 导出**：`GET /api/admin/billing/export?period=YYYY-MM&tenant_id=` 返回带 UTF-8 BOM 的 `text/csv`（`Content-Disposition: attachment`，列名 `day,task_code,tokens_in,tokens_out,cost_micros,recorded_ms`），复用 `usage_entries`；单元格对 `=+-@` 前置单引号防 CSV 公式注入。owner 可跨租户，普通 admin 越界 403，非法 period 400。
 - **租户级令牌桶限流**：`--rate-limit-per-min N`（默认 600，`0` 关闭）按租户桶连续补充令牌；超限回 `429 Too Many Requests` 并带 `Retry-After`（秒）与 `{"ok":false,"error":"tenant rate limit exceeded"}`；`/healthz`、`OPTIONS` 与 `/api/admin/health` 不受限流影响。
-- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M9 起当前 10）。
+- **运行态诊断**：`GET /api/admin/health`（owner/admin，限流时仍可用）返回 `schema_version`、`uptime_ms`、`multi_tenant`、`rate_limit_per_min`、`token_ttl_days`、`requests_total`、`requests_limited`、`status_counts`、`recent_requests`、`settled_total`、`last_settle_ms`、`tenants_total` 与订阅指标快照；`GET /healthz` 返回 `schema_version`（M10 起当前 11）。
 
 ### 安全与可运维性（M4，schema v6）
 
@@ -268,4 +268,17 @@ CLI：`nexus-server adaptive|memory|skills|skill|replans`；MCP：`adaptive_run`
 | `/api/templates` | GET | 列出计划模板（`enabled_only=true` 只看已启用，多租户按租户过滤） |
 | `/api/templates/enable` | POST | 显式审批启用/停用模板（`{"id", "enabled"}`，member 403，跨租户 403） |
 
-CLI：`nexus-server reflections [CODE] [--limit N]`、`templates [--enabled-only] [--tenant T]`、`template enable|disable|delete ID`；MCP：`reflections_list`、`templates_list`、`template_enable`（工具面共 20 个）。`nexus-server doctor` 新增 `agent_cognition`（反思数与模板数/待审批数）检查。
+CLI：`nexus-server reflections [CODE] [--limit N]`、`templates [--enabled-only] [--tenant T]`、`template enable|disable|delete ID`；MCP：`reflections_list`、`templates_list`、`template_enable`（M9 工具面共 20 个）。`nexus-server doctor` 新增 `agent_cognition`（反思数与模板数/待审批数）检查。
+
+### 经验加权与工具参数预判（M10，schema v11）
+
+- **Schema v11**：新增 `agent_feedback`（`task_code`、`round`、`tenant_id`、`target_type`、`target_id`、`outcome`、`delta`、`reason`、`created_ms`）；为 `agent_skills`、`agent_plan_templates` 追加 `score REAL NOT NULL DEFAULT 1.0`，检索排序乘以该权重。
+- **经验反馈**：每轮自适应运行结束后，按是否达成目标对本轮命中的记忆/技能/模板写反馈（成功 `+0.15`，失败 `-0.35`，夹在 `[0.1, 5.0]`）并落 `adaptive.feedback` 审计；失败降权而非删除，权重仅影响排序，不改变审批与权限门禁。
+- **工具参数预判**：在角色可见性检查之后、审批门禁与 `ToolHost::execute` 之前，按 `ToolSpec.parameters` 的 `required` / `type` / `enum` 及 `path` 相对性、`url` 协议等通用语义校验参数；拦截时写 `tool.preflight` 审计，以 `ToolErrorInfo` 回喂模型走 M8-C 纠错链路，不替代权限位或审批决策。
+- **停滞早停**：连续两轮反思均非 `success` 且质量差 `< 0.02` 时提前停止重规划，写 `adaptive.exhausted`（`reason="stall"`）；只收缩轮次，绝不突破 `max_replans` 上限。
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/feedback` | GET | 查询经验反馈账本（`target_type`、`target_id`、`limit`；多租户按当前租户过滤） |
+
+CLI：`nexus-server feedback [--type T] [--target ID] [--tenant T] [--limit N]`；MCP：`feedback_list`（工具面共 21 个）。`nexus-server doctor` 新增 `agent_feedback` 检查（反馈条数与降权次数）。

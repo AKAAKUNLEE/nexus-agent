@@ -22,6 +22,7 @@
 - **告警可靠投递与合规导出（M7，schema v8）**：维护静默窗口（规则专属优先于全平台）、失败 Webhook 持久化重试队列（指数退避、启动/请求/显式补投）、owner 独占静默与投递运维 API、管理审计与告警事件合规 CSV 导出（UTF-8 BOM、公式注入转义、角色范围隔离）及 `doctor` 静默/队列巡检。
 - **自适应智能层（M8，schema v9）**：自然语言目标动态规划 DAG（模型生成 + 离线启发式兜底，全程沿用隐私链）、失败诊断与评审不通过自动重规划返工（有界轮次）、跨任务记忆/经验检索注入、工具调用失败自纠错、终答自一致性多候选择优、成功轨迹沉淀待审批技能；权限位、审批门禁与租户隔离不变。
 - **认知闭环与后台可视化（M9，schema v10）**：每轮结构化自我反思（结论/质量/诊断/教训）并注入下一轮修复；成功轨迹沉淀可复用计划模板（默认待审批启用，复用仍走协议校验与权限门禁）；管理后台新增「智能层」页统一查看记忆、技能审批、计划模板、反思与重规划账本。
+- **经验加权与工具参数预判（M10，schema v11）**：按轮次成败反向升降记忆/技能/模板权重并落 `agent_feedback` 账本；工具调用前依据 `ToolSpec` JSON Schema 与路径/URL 语义预判参数有效性，拦截无效调用并回喂模型自纠错；连续两轮反思质量停滞时提前停止重规划（只收缩、不扩张轮次）。权限位、审批门禁、隐私链与租户隔离不变。
 
 ## 形态与状态
 
@@ -57,7 +58,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 产物：
 
-- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.10.0_x64-setup.exe`
+- `apps/desktop/src-tauri/target/release/bundle/nsis/NexusAgent Desktop_0.11.0_x64-setup.exe`
 - `apps/desktop/dist-portable/NexusAgent-Portable.zip`（解压后双击 `NexusAgent Desktop.exe`；`nexus-server.exe` 与 `Config/model.toml` 同目录，`Data/nexus.db` 自动落在程序目录）
 
 ## 快速使用
@@ -83,7 +84,7 @@ cd apps/desktop/src-tauri; cargo clippy --all-targets -- -D warnings
 
 ### MCP Server（stdio JSON-RPC 2.0）
 
-`nexus-server --mcp` 或 `nexus-server mcp`。提供 20 个工具：核心 `task_run`、`task_resume`、`task_status`、`audit_query`、`tools_list`；自适应与认知 `adaptive_run`、`memory_search`、`memory_save`、`skills_list`、`skill_enable`、`replans_list`、`reflections_list`、`templates_list`、`template_enable`；控制台 `tasks`、`task_cancel`、`approvals_pending`、`usage_summary`、`config_get`、`config_set`；另有 `approval/respond {code, approved, reason?}` 与上行通知 `notifications/approval_request`。`tools/call` 结果为 `{content:[{type:"text",text:"<JSON>"}], isError}`，需对 `text` 二次解析。
+`nexus-server --mcp` 或 `nexus-server mcp`。提供 21 个工具：核心 `task_run`、`task_resume`、`task_status`、`audit_query`、`tools_list`；自适应与认知 `adaptive_run`、`memory_search`、`memory_save`、`skills_list`、`skill_enable`、`replans_list`、`reflections_list`、`templates_list`、`template_enable`、`feedback_list`；控制台 `tasks`、`task_cancel`、`approvals_pending`、`usage_summary`、`config_get`、`config_set`；另有 `approval/respond {code, approved, reason?}` 与上行通知 `notifications/approval_request`。`tools/call` 结果为 `{content:[{type:"text",text:"<JSON>"}], isError}`，需对 `text` 二次解析。
 
 ### 本地 Web 服务 / 云端服务
 
@@ -112,6 +113,6 @@ HTTP 面：`POST /api/adaptive`（自然语言目标自适应执行，202）、`
 - [权限、沙箱与审批模型](docs/security.md)
 - [M1 端到端验收清单](docs/M1-acceptance.md)
 - [M2 四形态同源与云端 beta 验收](docs/M2-acceptance.md)
-- [M3 商业化：多租户与用户级鉴权验收](docs/M3-acceptance.md)（含 M4–M9 验收项）
+- [M3 商业化：多租户与用户级鉴权验收](docs/M3-acceptance.md)（含 M4–M10 验收项）
 - [部署样例（Docker / systemd / 计划任务）](deploy/README.md)
 - 三平台同步与发版：`python scripts/push_all.py "<message>"`（同步 GitHub / Gitee / CNB 的 main/master）、`python scripts/release_all.py <tag> --stage <dir> [--body-file <notes>]`（创建 tag / Release 并上传 4 个资产；凭据读环境变量，不入库）

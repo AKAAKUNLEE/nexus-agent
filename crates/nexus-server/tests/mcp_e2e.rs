@@ -124,7 +124,7 @@ fn mcp_stdio_end_to_end() {
     kernel.send(&request(2, "tools/list", json!({})));
     let resp = kernel.recv();
     assert_eq!(resp["id"], 2);
-    assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 20);
+    assert_eq!(resp["result"]["tools"].as_array().expect("tools").len(), 21);
 
     // 任务执行：异步派发 → 完成后按 id 回 RESULT-BLOCK 载荷。
     kernel.send(&request(

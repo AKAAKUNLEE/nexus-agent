@@ -157,7 +157,7 @@ fn alert_rules_owner_rbac_validation_metrics_and_audit() {
 
     let (status, health) = http(port, "GET", "/api/admin/health", Some(&owner_tok), None);
     assert_eq!(status, 200);
-    assert_eq!(health["schema_version"], 10);
+    assert_eq!(health["schema_version"], 11);
     assert_eq!(health["alert_rules"], 4);
     assert_eq!(health["alert_webhook_configured"], false);
 
@@ -290,7 +290,7 @@ fn doctor_cli_json_report_and_exit_codes() {
     assert_eq!(code, 2);
     assert_eq!(report["status"], "error");
     assert_eq!(report["ok"], false);
-    assert_eq!(report["schema_version"], 10);
+    assert_eq!(report["schema_version"], 11);
 
     let db = ws.root.join("Data").join("nexus.db");
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -307,7 +307,7 @@ fn doctor_cli_json_report_and_exit_codes() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    for expected in ["database", "integrity", "schema_version", "journal_mode", "storage", "wal_size", "expired_tokens", "subscriptions", "pending_approvals", "alerts", "alert_silences", "alert_deliveries", "agent_memory", "agent_skills", "agent_cognition", "config"] {
+    for expected in ["database", "integrity", "schema_version", "journal_mode", "storage", "wal_size", "expired_tokens", "subscriptions", "pending_approvals", "alerts", "alert_silences", "alert_deliveries", "agent_memory", "agent_skills", "agent_cognition", "agent_feedback", "config"] {
         assert!(names.contains(&expected), "missing check {expected}");
     }
 

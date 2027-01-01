@@ -20,8 +20,8 @@ use nexus_protocol::{
     Usage,
 };
 use nexus_store::{
-    AgentExperienceInput, AgentMemory, AgentPlanTemplate, AgentReflection, AgentReplan, AgentSkill,
-    OUTCOME_FAILURE, Store,
+    AgentExperienceInput, AgentFeedback, AgentMemory, AgentPlanTemplate, AgentReflection,
+    AgentReplan, AgentSkill, OUTCOME_FAILURE, Store,
 };
 use nexus_tools::ToolHost;
 use serde_json::{Value, json};
@@ -35,8 +35,8 @@ use crate::config::RuntimeConfig;
 use crate::error::{Result, RuntimeError};
 use crate::executor::{RuntimeExecutor, TaskContext};
 use crate::planner::{
-    AdaptiveOptions, DynamicPlanner, RepairDiagnosis, distill_plan_template, failure_diagnosis,
-    record_success_learning, review_rejected, short_hash, write_reflection,
+    AdaptiveOptions, DynamicPlanner, RepairDiagnosis, apply_round_feedback, distill_plan_template,
+    failure_diagnosis, record_success_learning, review_rejected, short_hash, write_reflection,
 };
 use crate::roles::{RiskLevel, RoleTable, risk_of};
 
@@ -65,6 +65,10 @@ pub struct AdaptiveOutcome {
     pub reflections: Vec<AgentReflection>,
     /// 成功后沉淀的候选计划模板（默认待审批启用，M9）。
     pub templates_distilled: Vec<AgentPlanTemplate>,
+    /// 每轮经验反馈账本（M10：按成败反向调整记忆/技能/模板权重）。
+    pub feedback: Vec<AgentFeedback>,
+    /// 是否因反思质量停滞而提前停止重规划（M10）。
+    pub stalled_early: bool,
 }
 
 /// 运行结果：调度报告 + 任务级 RESULT-BLOCK + 计划审批决定。
@@ -178,6 +182,8 @@ impl Runtime {
         let mut replans = Vec::new();
         let mut reflections: Vec<AgentReflection> = Vec::new();
         let mut templates_distilled = Vec::new();
+        let mut feedback = Vec::new();
+        let mut stalled_early = false;
         let mut diagnosis: Option<RepairDiagnosis> = None;
         let mut review_rounds = 0u8;
         let total_rounds = 1 + options.max_replans as usize;
@@ -280,6 +286,77 @@ impl Runtime {
                 reflections.push(refl);
             }
 
+            // 经验反馈（M10）：按本轮成败升降参与检索的记忆/技能/模板权重。
+            let round_success = run_status == ResultStatus::Done && review_rejection.is_none();
+            let feedback_reason = review_rejection
+                .as_deref()
+                .unwrap_or(if round_success { "达成目标" } else { "本轮未达成目标" });
+            let round_feedback = apply_round_feedback(
+                &self.store,
+                &code,
+                round as i64,
+                options,
+                &hints,
+                round_success,
+                feedback_reason,
+            );
+            if !round_feedback.is_empty() {
+                let _ = self.store.append_audit(
+                    "adaptive.feedback",
+                    Some(&code),
+                    None,
+                    Some("runtime"),
+                    &json!({
+                        "round": round,
+                        "outcome": if round_success { "success" } else { "failure" },
+                        "targets": round_feedback.iter().map(|f| json!({
+                            "type": f.target_type, "id": f.target_id, "delta": f.delta
+                        })).collect::<Vec<_>>(),
+                    }),
+                );
+                feedback.extend(round_feedback);
+            }
+
+            // 停滞早停（M10）：连续两轮反思均未达成且质量几乎无提升时，
+            // 提前结束重规划（只收缩轮次，绝不突破 max_replans 上限）。
+            if options.stall_early_stop
+                && round < total_rounds
+                && reflections.len() >= 2
+                && let (Some(prev), Some(last)) =
+                    (reflections.get(reflections.len() - 2), reflections.last())
+                && prev.verdict != nexus_store::REFLECTION_VERDICT_SUCCESS
+                && last.verdict != nexus_store::REFLECTION_VERDICT_SUCCESS
+                && (last.quality - prev.quality).abs() < 0.02
+            {
+                stalled_early = true;
+                let _ = self.store.append_audit(
+                    "adaptive.exhausted",
+                    Some(&code),
+                    None,
+                    Some("runtime"),
+                    &json!({
+                        "round": round,
+                        "reason": "stall",
+                        "quality": last.quality,
+                        "prev_quality": prev.quality,
+                    }),
+                );
+                return Ok(AdaptiveOutcome {
+                    base_code: base_code.clone(),
+                    code,
+                    rounds: round,
+                    status: ResultStatus::Failed,
+                    runs,
+                    replans,
+                    memories_used: hints.memories,
+                    skills_distilled: Vec::new(),
+                    reflections,
+                    templates_distilled,
+                    feedback,
+                    stalled_early,
+                });
+            }
+
             if run_status == ResultStatus::Done {
                 match review_rejection {
                     None => {
@@ -313,6 +390,8 @@ impl Runtime {
                             skills_distilled: skills,
                             reflections,
                             templates_distilled,
+                            feedback,
+                            stalled_early,
                         });
                     }
                     Some(rejection) if review_rounds < options.max_review_rounds => {
@@ -348,6 +427,8 @@ impl Runtime {
                             skills_distilled: Vec::new(),
                             reflections,
                             templates_distilled,
+                            feedback,
+                            stalled_early,
                         });
                     }
                 }
@@ -382,6 +463,8 @@ impl Runtime {
             skills_distilled: Vec::new(),
             reflections,
             templates_distilled,
+            feedback,
+            stalled_early,
         })
     }
 

@@ -123,3 +123,13 @@ M3 出口判据「付费转化与续费数据可观测」已通过 `GET /api/adm
 | 37 | CLI/MCP/HTTP 三接口面、管理后台「智能层」页、`doctor` 认知检查、schema v10 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m9_http_reflections_templates_and_rbac`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
 
 运维提示：`nexus-server reflections [CODE]` 查看每轮结论/质量/教训，`nexus-server templates` 列出候选计划模板，`nexus-server template enable <ID>` 或 `POST /api/templates/enable` 显式审批（member 403）。模板复用不绕过计划审批与工具门禁；`/admin` 新增「智能层」页统一呈现记忆、技能审批、模板审批、反思与重规划账本。
+
+## M10 经验加权与工具参数预判（v0.11.0）
+
+| # | 验收项 | 结论 | 证据 |
+|---|---|---|---|
+| 38 | Schema v11：`agent_feedback` 迁移幂等与租户隔离、`agent_skills`/`agent_plan_templates` 追加 `score`、成功提权/失败降权与上下界钳位、权重参与检索排序 | 通过 | `migrate.rs`、`agent_feedback_repo.rs::feedback_adjusts_scores_and_clamps`、`crates/nexus-runtime/tests/m10_self_tuning.rs::m10_feedback_is_tenant_scoped` |
+| 39 | 工具参数预判（JSON Schema + 路径/URL 语义）在审批与 ToolHost 前拦截无效调用并写 `tool.preflight` / `tool.self_correct`；经验反馈按成败升降权重；连续两轮反思停滞早停 | 通过 | `preflight.rs`、`executor.rs::dispatch_tool`、`planner.rs::apply_round_feedback`、`runtime.rs::run_adaptive`、`crates/nexus-runtime/tests/m10_self_tuning.rs`（4 项） |
+| 40 | CLI/MCP/HTTP 三接口面、管理后台权重与反馈展示、`doctor` 反馈检查、schema v11 回归与全量测试/clippy | 通过 | `cli.rs`、`mcp.rs`、`serve.rs`、`doctor.rs`、`apps/web/public/admin.html`、`tests/m8_http.rs::m10_http_feedback_ledger_tenant_isolation`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` |
+
+运维提示：`nexus-server feedback [--type T] [--target ID]` 或 `GET /api/feedback` 查看权重调整轨迹；`tool.preflight` 审计用于定位被预判拦截的模型调用，权限位与审批门禁不受影响。

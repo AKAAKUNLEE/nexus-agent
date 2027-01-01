@@ -442,6 +442,26 @@ impl Session {
                         .map_err(|e| e.to_string()),
                 )))
             }
+            "feedback_list" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                Some(Outgoing::Frame(self.respond_tool(
+                    id,
+                    self.store
+                        .list_agent_feedback(
+                            str_param(&args, "tenant_id"),
+                            str_param(&args, "target_type"),
+                            str_param(&args, "target_id"),
+                            limit,
+                        )
+                        .map(|feedback| {
+                            json!({"count": feedback.len(), "feedback": feedback})
+                        })
+                        .map_err(|e| e.to_string()),
+                )))
+            }
             other => Some(Outgoing::Frame(error_response(
                 id,
                 -32602,
@@ -1255,6 +1275,20 @@ pub fn mcp_tool_specs() -> Vec<Value> {
                     "enabled": { "type": "boolean" }
                 },
                 "required": ["id"]
+            }
+        }),
+        // --- M10 经验反馈账本 ---
+        json!({
+            "name": "feedback_list",
+            "description": "查询经验反馈账本（记忆/技能/模板权重调整记录，可按目标过滤）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tenant_id": { "type": "string" },
+                    "target_type": { "type": "string" },
+                    "target_id": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
             }
         }),
         // --- T8 控制台工具面 ---

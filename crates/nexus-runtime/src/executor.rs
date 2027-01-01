@@ -32,6 +32,7 @@ use crate::context::{self, ContextInput};
 use crate::roles::{RiskLevel, RolePolicy, RoleTable, risk_of};
 
 use crate::planner::AdaptiveOptions;
+use crate::preflight::{AUDIT_TOOL_PREFLIGHT, check as preflight_check};
 
 /// 任务级上下文（runtime 构造时注入）。
 #[derive(Debug, Clone, Default)]
@@ -178,6 +179,34 @@ impl RuntimeExecutor {
                     message: format!("tool '{}' is not available for this role", call.tool),
                 }),
             );
+        }
+        // 参数有效性预判（M10-B）：在审批门禁与 ToolHost 执行前拦截明显无效调用，
+        // 只做参数质量检查，绝不替代角色权限位与审批决策；失败照常回喂模型自纠错。
+        if self.task.adaptive.preflight_tools
+            && let Some(spec) = &spec
+        {
+            let verdict = preflight_check(spec, &call.args);
+            if !verdict.ok {
+                self.audit(
+                    AUDIT_TOOL_PREFLIGHT,
+                    &req.task_code,
+                    &req.subtask_id,
+                    &json!({
+                        "tool": call.tool,
+                        "code": verdict.code,
+                        "reason": verdict.reason,
+                        "args": call.args,
+                    }),
+                );
+                return tool_result_json(
+                    false,
+                    None,
+                    Some(ToolErrorInfo {
+                        code: verdict.code,
+                        message: verdict.reason,
+                    }),
+                );
+            }
         }
         // 审批门禁（策略映射；Never 策略下不请求，ToolHost 的 tool_call 审计照写）。
         if requires_approval(self.task.approval_policy, risk) {

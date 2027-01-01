@@ -14,8 +14,10 @@ use nexus_protocol::{
     ApprovalPolicy, Constraints, PROTOCOL_VERSION, Privacy, Role, SubTask, TaskCard, validate,
 };
 use nexus_store::{
-    AgentExperience, AgentMemory, AgentPlanTemplate, AgentPlanTemplateInput, AgentReflection,
-    AgentSkill, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, REFLECTION_VERDICT_FAILURE,
+    AgentExperience, AgentFeedback, AgentFeedbackInput, AgentMemory, AgentPlanTemplate,
+    AgentPlanTemplateInput, AgentReflection, AgentSkill, FEEDBACK_OUTCOME_FAILURE,
+    FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, FEEDBACK_TARGET_SKILL,
+    FEEDBACK_TARGET_TEMPLATE, MEMORY_SCOPE_TASK, OUTCOME_SUCCESS, REFLECTION_VERDICT_FAILURE,
     REFLECTION_VERDICT_PARTIAL, REFLECTION_VERDICT_SUCCESS, Store, TEMPLATE_SCOPE_GLOBAL,
     TEMPLATE_SCOPE_TENANT,
 };
@@ -44,6 +46,12 @@ pub struct AdaptiveOptions {
     pub reflect: bool,
     /// 成功后是否沉淀候选计划模板（默认禁用，须显式审批启用）。
     pub distill_templates: bool,
+    /// 是否按任务成败反向调整记忆/技能/模板权重（M10）。
+    pub feedback_weighting: bool,
+    /// 是否在工具执行前做参数有效性预判（M10）。
+    pub preflight_tools: bool,
+    /// 连续两轮反思质量停滞时提前停止重规划（M10，只收缩不扩张轮次）。
+    pub stall_early_stop: bool,
     /// 自动写入记忆的作用域：`global` / `tenant` / `task`。
     pub memory_scope: String,
     /// 可选的基础任务码（服务侧需预先登记租户归属时传入）。
@@ -65,6 +73,9 @@ impl Default for AdaptiveOptions {
             reuse_templates: true,
             reflect: true,
             distill_templates: true,
+            feedback_weighting: true,
+            preflight_tools: true,
+            stall_early_stop: true,
             memory_scope: "global".to_owned(),
             base_code: None,
             tenant_id: String::new(),
@@ -694,6 +705,59 @@ pub fn write_reflection(
             &lesson,
         )
         .ok()
+}
+
+/// 按本轮成败对参与检索的记忆/技能/模板施加经验反馈并落账（M10）。
+/// 成功提权、失败降权；仅影响后续检索排序，不改变任何审批与权限门禁。
+pub fn apply_round_feedback(
+    store: &Store,
+    code: &str,
+    round: i64,
+    options: &AdaptiveOptions,
+    hints: &PlanHints,
+    success: bool,
+    reason: &str,
+) -> Vec<AgentFeedback> {
+    if !options.feedback_weighting {
+        return Vec::new();
+    }
+    let outcome = if success {
+        FEEDBACK_OUTCOME_SUCCESS
+    } else {
+        FEEDBACK_OUTCOME_FAILURE
+    };
+    let reason = truncate(reason, 160);
+    let targets = hints
+        .memories
+        .iter()
+        .map(|m| (FEEDBACK_TARGET_MEMORY, m.id.as_str()))
+        .chain(
+            hints
+                .skills
+                .iter()
+                .map(|s| (FEEDBACK_TARGET_SKILL, s.id.as_str())),
+        )
+        .chain(
+            hints
+                .templates
+                .iter()
+                .map(|t| (FEEDBACK_TARGET_TEMPLATE, t.id.as_str())),
+        );
+    let mut out = Vec::new();
+    for (target_type, target_id) in targets {
+        if let Ok(fb) = store.apply_agent_feedback(AgentFeedbackInput {
+            task_code: code.to_owned(),
+            round,
+            tenant_id: options.tenant_id.clone(),
+            target_type: target_type.to_owned(),
+            target_id: target_id.to_owned(),
+            outcome: outcome.to_owned(),
+            reason: reason.clone(),
+        }) {
+            out.push(fb);
+        }
+    }
+    out
 }
 
 fn normalize_memory_scope(scope: &str) -> String {

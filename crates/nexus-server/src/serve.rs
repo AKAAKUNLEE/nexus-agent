@@ -1013,6 +1013,7 @@ impl Server {
             ("GET", "/api/reflections") => self.api_reflections(stream, req, principal),
             ("GET", "/api/templates") => self.api_templates_list(stream, req, principal),
             ("POST", "/api/templates/enable") => self.api_template_enable(stream, req, principal),
+            ("GET", "/api/feedback") => self.api_feedback_list(stream, req, principal),
             ("GET", "/api/usage") => {
                 if self.multi_tenant {
                     let value = match usage_summary_json_for_tenant(store, &principal.tenant_id) {
@@ -1668,6 +1669,32 @@ impl Server {
         match self.store.set_agent_plan_template_enabled(id, enabled) {
             Ok(true) => write_json(stream, 200, &json!({"ok": true, "id": id, "enabled": enabled})),
             Ok(false) => json_error(stream, 404, "template not found"),
+            Err(e) => json_error(stream, 500, &e.to_string()),
+        }
+    }
+
+    fn api_feedback_list(
+        &self,
+        stream: &mut TcpStream,
+        req: &Request,
+        principal: &AuthPrincipal,
+    ) -> std::io::Result<()> {
+        let limit = req
+            .query("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50);
+        let tenant = self.multi_tenant.then_some(principal.tenant_id.as_str());
+        match self.store.list_agent_feedback(
+            tenant,
+            req.query("target_type"),
+            req.query("target_id"),
+            limit,
+        ) {
+            Ok(feedback) => write_json(
+                stream,
+                200,
+                &json!({"count": feedback.len(), "feedback": feedback}),
+            ),
             Err(e) => json_error(stream, 500, &e.to_string()),
         }
     }

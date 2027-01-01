@@ -90,6 +90,7 @@ pub struct AgentSkill {
     pub source_task_code: String,
     pub success_count: i64,
     pub enabled: bool,
+    pub score: f64,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
@@ -393,7 +394,7 @@ impl Store {
             c.query_row(
                 "SELECT id, name, description, trigger_tags_json, steps_json, required_perms,
                         risk, approval_required, source_task_code, success_count, enabled,
-                        created_ms, updated_ms
+                        created_ms, updated_ms, score
                  FROM agent_skills WHERE name = ?1",
                 [&input.name],
                 row_to_skill,
@@ -407,7 +408,7 @@ impl Store {
             let mut stmt = c.prepare(
                 "SELECT id, name, description, trigger_tags_json, steps_json, required_perms,
                         risk, approval_required, source_task_code, success_count, enabled,
-                        created_ms, updated_ms
+                        created_ms, updated_ms, score
                  FROM agent_skills WHERE id = ?1 OR name = ?1",
             )?;
             let mut rows = stmt.query([id])?;
@@ -423,7 +424,7 @@ impl Store {
             let sql = format!(
                 "SELECT id, name, description, trigger_tags_json, steps_json, required_perms,
                         risk, approval_required, source_task_code, success_count, enabled,
-                        created_ms, updated_ms
+                        created_ms, updated_ms, score
                  FROM agent_skills {}
                  ORDER BY enabled DESC, success_count DESC, name",
                 if enabled_only { "WHERE enabled = 1" } else { "" }
@@ -444,8 +445,9 @@ impl Store {
                 let score = if tokens.is_empty() {
                     0.0
                 } else {
-                    score_text(&tokens, &s.trigger_tags) * 4.0
-                        + score_text(&tokens, &[s.name.clone(), s.description.clone()])
+                    s.score
+                        * (score_text(&tokens, &s.trigger_tags) * 4.0
+                            + score_text(&tokens, &[s.name.clone(), s.description.clone()]))
                 };
                 (score, s)
             })
@@ -607,6 +609,7 @@ fn row_to_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSkill> {
         source_task_code: row.get(8)?,
         success_count: row.get(9)?,
         enabled: row.get::<_, i64>(10)? != 0,
+        score: row.get(13)?,
         created_ms: row.get(11)?,
         updated_ms: row.get(12)?,
     })
@@ -695,7 +698,7 @@ mod tests {
     #[test]
     fn memory_crud_search_and_hits() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 10);
+        assert_eq!(store.user_version().expect("version"), 11);
         store
             .save_agent_memory(mem("m1", "SQLite 备份", "先 WAL 检查点再在线备份", &["sqlite", "backup"], MEMORY_SCOPE_GLOBAL, ""))
             .expect("save");

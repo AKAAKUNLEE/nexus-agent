@@ -62,6 +62,7 @@ pub fn dispatch(args: &[String]) -> i32 {
         "reflections" => cmd_reflections(&parsed),
         "templates" => cmd_templates(&parsed),
         "template" => cmd_template(&parsed),
+        "feedback" => cmd_feedback(&parsed),
         other => {
             eprintln!("unknown command: {other}");
             usage();
@@ -869,6 +870,35 @@ fn cmd_template(parsed: &Parsed) -> i32 {
     }
 }
 
+fn cmd_feedback(parsed: &Parsed) -> i32 {
+    let store = match open_store(parsed) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let limit = parsed
+        .value("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50);
+    match store.list_agent_feedback(
+        parsed.value("tenant"),
+        parsed.value("type"),
+        parsed.value("target"),
+        limit,
+    ) {
+        Ok(feedback) => {
+            print_json(&json!({"count": feedback.len(), "feedback": feedback}));
+            0
+        }
+        Err(e) => {
+            eprintln!("feedback: {e}");
+            1
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 输出
 // ---------------------------------------------------------------------------
@@ -901,6 +931,7 @@ pub fn usage() {
          replans CODE                    print adaptive replan ledger as JSON\n  \
          reflections [CODE] [--limit N]  print structured self-reflections\n  \
          templates [--enabled-only] [--tenant T] / template enable|disable|delete ID\n  \
+         feedback [--type T] [--target ID] [--tenant T] [--limit N]  print experience feedback ledger\n  \
          --version | -h               print version / this help"
     );
 }

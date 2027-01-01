@@ -63,7 +63,7 @@ pre.mini-pre { font-size: 11px; color: var(--muted); max-width: 260px; }
 <body>
 <div class="app">
   <aside class="sidebar">
-    <div class="brand">NexusAgent<small>云端管理后台 · M9</small></div>
+    <div class="brand">NexusAgent<small>云端管理后台 · M10</small></div>
     <button class="nav-item active" data-tab="overview">概览指标</button>
     <button class="nav-item" data-tab="subscriptions">订阅管理</button>
     <button class="nav-item" data-tab="billing">账单与配额</button>
@@ -585,26 +585,27 @@ async function renderReliability() {
 }
 
 async function renderCognition() {
-  const [memories, skills, templates, reflections] = await Promise.all([
+  const [memories, skills, templates, reflections, feedback] = await Promise.all([
     api("/api/memories?q=&limit=50"),
     api("/api/skills"),
     api("/api/templates"),
     api("/api/reflections?limit=50"),
+    api("/api/feedback?limit=50"),
   ]);
   const mRows = (memories.memories || []).map((m) => `<tr>
     <td><code>${esc(m.id)}</code></td><td>${esc(m.title)}</td>
     <td>${esc(m.scope)}</td><td>${esc((m.tags || []).join(", "))}</td>
-    <td>${m.hits}</td><td>${ts(m.updated_ms)}</td>
+    <td>${Number(m.score ?? 1).toFixed(2)}</td><td>${m.hits}</td><td>${ts(m.updated_ms)}</td>
   </tr>`).join("");
   const sRows = (skills.skills || []).map((s) => `<tr>
     <td><code>${esc(s.id)}</code></td><td>${esc(s.name)}</td><td>${esc(s.description)}</td>
-    <td>${esc(s.required_perms)} / ${esc(s.risk)}</td><td>${s.success_count}</td>
+    <td>${esc(s.required_perms)} / ${esc(s.risk)}</td><td>${Number(s.score ?? 1).toFixed(2)}</td><td>${s.success_count}</td>
     <td>${s.enabled ? statusTag("enabled") : statusTag("pending")}</td>
     <td><button class="mini" data-skill="${esc(s.id)}" data-enable="${s.enabled ? "false" : "true"}">${s.enabled ? "停用" : "审批启用"}</button></td>
   </tr>`).join("");
   const tRows = (templates.templates || []).map((t) => `<tr>
     <td><code>${esc(t.id)}</code></td><td>${esc(t.title)}</td><td>${esc(t.scope)}</td>
-    <td>${esc((t.tags || []).join(", "))}</td><td>${t.success_count} / ${t.hits}</td>
+    <td>${esc((t.tags || []).join(", "))}</td><td>${Number(t.score ?? 1).toFixed(2)}</td><td>${t.success_count} / ${t.hits}</td>
     <td>${t.enabled ? statusTag("enabled") : statusTag("pending")}</td>
     <td><button class="mini" data-tpl="${esc(t.id)}" data-enable="${t.enabled ? "false" : "true"}">${t.enabled ? "停用" : "审批启用"}</button></td>
   </tr>`).join("");
@@ -612,6 +613,12 @@ async function renderCognition() {
     <td>${r.seq}</td><td><code>${esc(r.task_code)}</code></td><td>${r.round}</td>
     <td>${statusTag(r.verdict)}</td><td>${Number(r.quality || 0).toFixed(2)}</td>
     <td>${esc((r.findings || []).join(" · "))}</td><td>${esc(r.lesson)}</td><td>${ts(r.created_ms)}</td>
+  </tr>`).join("");
+  const fRows = (feedback.feedback || []).map((f) => `<tr>
+    <td>${f.seq}</td><td><code>${esc(f.task_code)}</code></td><td>${f.round}</td>
+    <td>${esc(f.target_type)}</td><td><code>${esc(f.target_id)}</code></td>
+    <td>${statusTag(f.outcome)}</td><td>${Number(f.delta || 0).toFixed(2)}</td>
+    <td>${esc(f.reason)}</td><td>${ts(f.created_ms)}</td>
   </tr>`).join("");
   $("#tab-cognition").innerHTML = `
     <div class="panel"><h2>自适应运行与记忆检索</h2>
@@ -630,10 +637,11 @@ async function renderCognition() {
         <button id="mem-search">检索记忆</button>
       </div>
     </div>
-    <div class="panel"><h2>记忆账本（${memories.count ?? 0}）</h2>${table(["ID", "标题", "作用域", "标签", "命中", "更新"], mRows)}</div>
-    <div class="panel"><h2>沉淀技能（${skills.count ?? 0}，待审批须显式启用）</h2>${table(["ID", "名称", "描述", "权限/风险", "成功", "状态", "操作"], sRows)}</div>
-    <div class="panel"><h2>计划模板（${templates.count ?? 0}，启用后供规划器复用）</h2>${table(["ID", "标题", "作用域", "标签", "成功/命中", "状态", "操作"], tRows)}</div>
+    <div class="panel"><h2>记忆账本（${memories.count ?? 0}）</h2>${table(["ID", "标题", "作用域", "标签", "权重", "命中", "更新"], mRows)}</div>
+    <div class="panel"><h2>沉淀技能（${skills.count ?? 0}，待审批须显式启用）</h2>${table(["ID", "名称", "描述", "权限/风险", "权重", "成功", "状态", "操作"], sRows)}</div>
+    <div class="panel"><h2>计划模板（${templates.count ?? 0}，启用后供规划器复用）</h2>${table(["ID", "标题", "作用域", "标签", "权重", "成功/命中", "状态", "操作"], tRows)}</div>
     <div class="panel"><h2>结构化自我反思（${reflections.count ?? 0}）</h2>${table(["Seq", "任务码", "轮次", "结论", "质量", "诊断", "教训", "时间"], rRows)}</div>
+    <div class="panel"><h2>经验反馈账本（${feedback.count ?? 0}，按成败自动升降权重）</h2>${table(["Seq", "任务码", "轮次", "目标类型", "目标 ID", "结论", "Δ权重", "原因", "时间"], fRows)}</div>
     <div class="panel"><h2>重规划账本</h2>
       <div class="row"><input id="rp-code" placeholder="基础任务码 adaptive-..." style="width:280px" /><button id="rp-query">查询</button></div>
       <div class="row"><pre id="rp-result" class="mini-pre"></pre></div>

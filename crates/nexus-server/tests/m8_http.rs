@@ -13,7 +13,10 @@ use std::time::Duration;
 use common::{MockResponse, MockServer, TempWorkspace, write_config};
 use nexus_server::engine::EngineOptions;
 use nexus_server::serve::{ServeOptions, spawn};
-use nexus_store::{MEMORY_SCOPE_TENANT, ROLE_MEMBER, ROLE_OWNER, Store};
+use nexus_store::{
+    AgentFeedbackInput, FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, MEMORY_SCOPE_TENANT,
+    ROLE_MEMBER, ROLE_OWNER, Store,
+};
 use serde_json::{Value, json};
 
 fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: Option<&str>) -> (u16, Value) {
@@ -291,4 +294,46 @@ fn m9_http_reflections_templates_and_rbac() {
     assert_eq!(enabled["enabled"], true);
     let (_, enabled_list) = http(port, "GET", "/api/templates?enabled_only=true", Some(&owner_a), None);
     assert_eq!(enabled_list["count"], 1);
+}
+
+#[test]
+fn m10_http_feedback_ledger_tenant_isolation() {
+    let (_ws, db, port, _model) = setup("m10-http");
+    let owner_a = token_for(&db, "Acme", ROLE_OWNER);
+    let owner_b = token_for(&db, "Beta", ROLE_OWNER);
+    let store = Store::open(&db).unwrap();
+    let tenants = store.list_tenants().unwrap();
+    let id_a = tenants.iter().find(|t| t.name == "Acme").unwrap().id.clone();
+    let id_b = tenants.iter().find(|t| t.name == "Beta").unwrap().id.clone();
+    for (tenant_id, target) in [(&id_a, "mem-a"), (&id_b, "mem-b")] {
+        store
+            .apply_agent_feedback(AgentFeedbackInput {
+                task_code: "t-fb-http".into(),
+                round: 1,
+                tenant_id: tenant_id.clone(),
+                target_type: FEEDBACK_TARGET_MEMORY.into(),
+                target_id: target.into(),
+                outcome: FEEDBACK_OUTCOME_SUCCESS.into(),
+                reason: "http check".into(),
+            })
+            .unwrap();
+    }
+
+    let (status, list_a) = http(port, "GET", "/api/feedback?limit=50", Some(&owner_a), None);
+    assert_eq!(status, 200, "body={list_a}");
+    assert_eq!(list_a["count"], 1);
+    assert_eq!(list_a["feedback"][0]["target_id"], "mem-a");
+    let (_, list_b) = http(port, "GET", "/api/feedback?limit=50", Some(&owner_b), None);
+    assert_eq!(list_b["count"], 1);
+    assert_eq!(list_b["feedback"][0]["target_id"], "mem-b");
+    let (_, filtered) = http(
+        port,
+        "GET",
+        "/api/feedback?target_type=memory&target_id=mem-a",
+        Some(&owner_a),
+        None,
+    );
+    assert_eq!(filtered["count"], 1);
+    let (status, _) = http(port, "GET", "/api/feedback", None, None);
+    assert_eq!(status, 401);
 }

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 当前 schema 版本（新增迁移时只改这里）。
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 fn temp_store() -> (PathBuf, Store) {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);

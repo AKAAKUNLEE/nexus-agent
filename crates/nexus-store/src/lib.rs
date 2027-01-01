@@ -7,6 +7,7 @@
 
 mod admin_audit_repo;
 mod agent_cognition_repo;
+mod agent_feedback_repo;
 mod agent_memory_repo;
 mod alert_ops_repo;
 mod alert_repo;
@@ -28,6 +29,12 @@ pub use agent_cognition_repo::{
     AgentPlanTemplate, AgentPlanTemplateInput, AgentReflection, REFLECTION_VERDICT_FAILURE,
     REFLECTION_VERDICT_PARTIAL, REFLECTION_VERDICT_SUCCESS, TEMPLATE_SCOPE_GLOBAL,
     TEMPLATE_SCOPE_TENANT,
+};
+pub use agent_feedback_repo::{
+    FEEDBACK_DELTA_FAILURE, FEEDBACK_DELTA_SUCCESS, FEEDBACK_OUTCOME_FAILURE,
+    FEEDBACK_OUTCOME_SUCCESS, FEEDBACK_TARGET_MEMORY, FEEDBACK_TARGET_SKILL,
+    FEEDBACK_TARGET_TEMPLATE, SCORE_MAX, SCORE_MIN, AgentFeedback, AgentFeedbackInput,
+    clamp_score, feedback_delta,
 };
 pub use agent_memory_repo::{
     AgentExperience, AgentExperienceInput, AgentMemory, AgentMemoryInput, AgentReplan, AgentSkill,

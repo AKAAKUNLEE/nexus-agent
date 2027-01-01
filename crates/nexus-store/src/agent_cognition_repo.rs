@@ -46,6 +46,7 @@ pub struct AgentPlanTemplate {
     pub success_count: i64,
     pub hits: i64,
     pub enabled: bool,
+    pub score: f64,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
@@ -195,7 +196,7 @@ impl Store {
             let mut stmt = c.prepare(
                 "SELECT id, name, pattern_key, title, goal_hint, tags_json, dag_json,
                         required_perms, scope, tenant_id, success_count, hits, enabled,
-                        created_ms, updated_ms
+                        created_ms, updated_ms, score
                  FROM agent_plan_templates WHERE id = ?1",
             )?;
             let row = stmt.query_row([&input.id], row_to_template)?;
@@ -212,7 +213,7 @@ impl Store {
             let mut sql = String::from(
                 "SELECT id, name, pattern_key, title, goal_hint, tags_json, dag_json,
                         required_perms, scope, tenant_id, success_count, hits, enabled,
-                        created_ms, updated_ms
+                        created_ms, updated_ms, score
                  FROM agent_plan_templates WHERE 1=1",
             );
             let mut args: Vec<String> = Vec::new();
@@ -252,7 +253,7 @@ impl Store {
                 let score = score_text(&tokens, &t.tags) * 4.0
                     + score_text(&tokens, &[t.title.clone(), t.goal_hint.clone(), t.name.clone()])
                     + score_text(&tokens, std::slice::from_ref(&t.pattern_key)) * 2.0;
-                (score, t)
+                (t.score * score, t)
             })
             .filter(|(s, _)| *s > 0.0)
             .collect::<Vec<_>>();
@@ -338,6 +339,7 @@ fn row_to_template(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentPlanTemplat
         success_count: row.get(10)?,
         hits: row.get(11)?,
         enabled: row.get::<_, i64>(12)? != 0,
+        score: row.get(15)?,
         created_ms: row.get(13)?,
         updated_ms: row.get(14)?,
     })
@@ -350,7 +352,7 @@ mod tests {
     #[test]
     fn reflections_and_templates_require_approval_and_tenant_scope() {
         let store = Store::open_in_memory().expect("open");
-        assert_eq!(store.user_version().expect("version"), 10);
+        assert_eq!(store.user_version().expect("version"), 11);
 
         let r = store
             .save_agent_reflection(

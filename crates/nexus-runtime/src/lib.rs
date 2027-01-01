@@ -12,6 +12,7 @@ pub mod context;
 pub mod error;
 pub mod executor;
 pub mod planner;
+pub mod preflight;
 pub mod roles;
 pub mod runtime;
 
@@ -30,4 +31,5 @@ pub use config::RuntimeConfig;
 pub use error::{Result, RuntimeError};
 pub use executor::{RuntimeExecutor, TaskContext};
 pub use roles::{RiskLevel, RolePolicy, RoleTable, risk_of};
+pub use preflight::{AUDIT_TOOL_PREFLIGHT, PreflightVerdict, check as preflight_check};
 pub use runtime::{AdaptiveContext, AdaptiveOutcome, RunOutcome, Runtime};
