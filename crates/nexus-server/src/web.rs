@@ -182,8 +182,55 @@ fn route(
     let is_admin = principal.as_ref().is_some_and(|p| p.role == ROLE_ADMIN);
     let store: &Store = &wb.engine().store;
 
+    let actor = principal
+        .as_ref()
+        .map(|p| p.token_id.clone())
+        .unwrap_or_else(|| "web".to_owned());
+
     match (method, segments.as_slice()) {
         ("GET", ["api", "doctor"]) => ok_json(wb.doctor()),
+        // 内置代码编辑器：与内核共用路径沙箱，写操作写只追加审计。
+        ("GET", ["api", "files"]) => editor_result(
+            wb.editor()
+                .list()
+                .map(|v| serde_json::to_value(v).unwrap()),
+        ),
+        ("GET", ["api", "files", "content"]) => {
+            let path = query_param(query, "path")
+                .map(url_decode)
+                .unwrap_or_default();
+            editor_result(
+                wb.editor()
+                    .read(&path)
+                    .map(|v| serde_json::to_value(v).unwrap()),
+            )
+        }
+        ("PUT", ["api", "files", "content"]) => {
+            let v: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return bad_request(e.to_string()),
+            };
+            let path = v["path"].as_str().unwrap_or("");
+            let content = v["content"].as_str().unwrap_or("");
+            editor_result(
+                wb.editor()
+                    .save(path, content, Some(&actor), store)
+                    .map(|v| serde_json::to_value(v).unwrap()),
+            )
+        }
+        ("POST", ["api", "files", "new"]) => {
+            let v: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return bad_request(e.to_string()),
+            };
+            let path = v["path"].as_str().unwrap_or("");
+            let content = v["content"].as_str().unwrap_or("");
+            editor_result(
+                wb.editor()
+                    .create(path, content, Some(&actor), store)
+                    .map(|v| serde_json::to_value(v).unwrap()),
+            )
+        }
         ("GET", ["api", "me"]) => {
             let p = match &principal {
                 Some(p) => p,
@@ -488,8 +535,46 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+fn url_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn ok_json(value: Value) -> (u16, &'static str, Vec<u8>) {
     (200, "application/json; charset=utf-8", value.to_string().into_bytes())
+}
+
+fn editor_result(result: Result<Value, String>) -> (u16, &'static str, Vec<u8>) {
+    match result {
+        Ok(v) => ok_json(v),
+        Err(e) => bad_request(e),
+    }
 }
 
 fn ok_result(result: Result<Value, String>) -> (u16, &'static str, Vec<u8>) {
@@ -513,12 +598,12 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NexusAgent Workbench</title>
 <style>
-:root{--bg:#0f1117;--panel:#171a23;--line:#2a2f3d;--text:#e6e9f2;--muted:#939bb0;--accent:#5b8cff;--ok:#3ddc97;--warn:#ffb454;--err:#ff6b6b;--assistant-w:380px;--header-h:53px}
+:root{--bg:#0f1117;--panel:#171a23;--line:#2a2f3d;--text:#e6e9f2;--muted:#939bb0;--accent:#5b8cff;--ok:#3ddc97;--warn:#ffb454;--err:#ff6b6b;--assistant-w:380px;--header-h:53px;--code-font:12.5px/1.55 ui-monospace,Consolas,"Cascadia Mono",monospace}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,Segoe UI,sans-serif}
 header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-height:var(--header-h);padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
-header b{font-size:16px}header small{color:var(--muted);margin-left:12px}.head-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.meta{color:var(--muted);font-size:12px}
-.main{display:grid;grid-template-columns:280px minmax(0,1fr);height:calc(100vh - var(--header-h));margin-right:var(--assistant-w)}
-.col{border-right:1px solid var(--line);padding:14px;overflow:auto}.col:last-child{border-right:0}
+header b{font-size:16px}header small{color:var(--muted);margin-left:12px}.head-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.meta,.muted{color:var(--muted);font-size:12px}
+.main{display:grid;grid-template-columns:264px minmax(0,1fr);height:calc(100vh - var(--header-h));margin-right:var(--assistant-w)}
+.col{border-right:1px solid var(--line);padding:14px;overflow:auto}.col.center{display:flex;flex-direction:column;overflow:hidden;padding:0;border-right:0}
 #assistant{position:fixed;top:var(--header-h);right:0;bottom:0;width:var(--assistant-w);border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;padding:14px;z-index:10}
 #assistant h2{display:flex;align-items:center;justify-content:space-between;margin:0 0 10px}
 h2{margin:0 0 10px;font-size:13px;letter-spacing:.04em;color:var(--muted);text-transform:uppercase}
@@ -544,22 +629,67 @@ button.mode.active{background:var(--accent);border-color:var(--accent);color:#ff
 .item.active{border-color:var(--accent)}.item .meta{color:var(--muted);font-size:12px}
 .badge{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;border:1px solid var(--line)}
 .badge.done{color:var(--ok)}.badge.running{color:var(--accent)}.badge.failed{color:var(--err)}.badge.cancelled{color:var(--warn)}
-.log{font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;background:#10131b;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:calc(100vh - 420px);overflow:auto}
+.log{font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;background:#10131b;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;flex:1;min-height:90px}
 .empty{color:var(--muted)}
-@media (max-width:860px){.main{grid-template-columns:1fr;margin-right:0;height:auto}.col{border-right:0;border-bottom:1px solid var(--line)}#assistant{position:static;width:auto;height:auto;border-left:0;border-top:1px solid var(--line)}.chat{max-height:50vh}.log{max-height:50vh}}
+#editorPane{display:flex;flex-direction:column;flex:1 1 62%;min-height:260px;padding:12px 14px;border-bottom:1px solid var(--line)}
+#activityPane{flex:0 1 38%;min-height:150px;overflow:auto;padding:12px 14px}
+.pane-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.pane-head h2{margin:0}.tools{flex:0 0 auto;gap:6px}.tools>*{flex:0 0 auto;font-size:12px;padding:5px 9px}
+.tree-toolbar{display:flex;gap:6px;margin:6px 0}.tree-toolbar button{font-size:12px;padding:4px 8px;flex:1}
+.tree{font:12px/1.6 ui-monospace,Consolas,monospace;max-height:34vh;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:6px;background:#10131b}
+.tree-row{display:flex;justify-content:space-between;gap:6px;padding:2px 6px;border-radius:4px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tree-row:hover{background:#1d2332}.tree-row.active{background:#233257;color:#fff}.tree-row.dir{color:#9bbaff}
+.tree-row .sz{color:#5c6580;font-size:11px;flex:0 0 auto}
+.tabs{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px;min-height:30px}
+button.tab{font:12px/1.4 ui-monospace,Consolas,monospace;padding:4px 9px;background:#10131b;white-space:nowrap;flex:0 0 auto}
+button.tab.active{background:#233257;border-color:var(--accent);color:#fff}
+button.tab.dirty::after{content:' ●';color:var(--warn)}
+.editor-empty{flex:1;display:flex;align-items:center;justify-content:center;color:var(--muted);border:1px dashed var(--line);border-radius:8px;font-size:13px}
+.editor-surface{flex:1;display:flex;min-height:0;border:1px solid var(--line);border-radius:8px;background:#0c0f16;overflow:hidden;font:var(--code-font)}
+.gutter,.code-layer{margin:0;padding:10px 12px;tab-size:4;white-space:pre;line-height:1.55;font:inherit}
+.gutter{flex:0 0 52px;text-align:right;color:#5c6580;background:#0a0d13;border-right:1px solid var(--line);user-select:none;overflow:hidden}
+.code-wrap{position:relative;flex:1;min-width:0;overflow:hidden}
+.code-layer{position:absolute;inset:0;width:100%;height:100%;border:0;background:transparent}
+#highlight{color:var(--text);pointer-events:none;overflow:hidden}
+#codeArea{color:transparent;caret-color:var(--text);resize:none;outline:none;overflow:auto;white-space:pre}
+#codeArea::selection{background:#2c4a80}
+.tok-comment{color:#6b7690;font-style:italic}.tok-str{color:#a5e075}.tok-num{color:#ffb454}.tok-kw{color:#7aa2ff;font-weight:600}
+.editor-bar{display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-size:11px;padding-top:6px;flex-wrap:wrap}
+@media (max-width:860px){.main{grid-template-columns:1fr;margin-right:0;height:auto}.col{border-right:0;border-bottom:1px solid var(--line)}#editorPane{min-height:360px}#activityPane{min-height:220px}.tree{max-height:24vh}#assistant{position:static;width:auto;height:auto;border-left:0;border-top:1px solid var(--line)}.chat{max-height:50vh}.log{max-height:50vh}}
 </style>
 </head>
 <body>
-<header><div><b>NexusAgent Workbench</b><small id="doctor">loading doctor...</small></div><div class="head-right"><small>阶段三 · IDE / 移动云端 / 企业级治理</small><input id="token" type="password" placeholder="Bearer token（多租户模式）" style="width:190px"></div></header>
+<header><div><b>NexusAgent Workbench</b><small id="doctor">loading doctor...</small></div><div class="head-right"><small>阶段三 · 内置代码编辑器 / IDE / 移动云端 / 企业级治理</small><input id="token" type="password" placeholder="Bearer token（多租户模式）" style="width:190px"></div></header>
 <div class="main">
   <div class="col">
     <div id="me" class="meta"></div>
     <h2>任务列表</h2><div id="sessions"></div>
+    <h2 style="margin-top:14px">工作区文件</h2>
+    <div class="tree-toolbar"><button id="btnNewFile" type="button">新建文件</button><button id="btnRefreshTree" type="button">刷新</button></div>
+    <div id="fileTree" class="tree"><span class="empty">加载中…</span></div>
   </div>
-  <div class="col">
-    <h2>会话事件 / 审计 <span id="selected" class="muted"></span></h2>
-    <div id="events" class="log"><span class="empty">选择一个任务查看事件流</span></div>
-    <h2 style="margin-top:14px">待决审批</h2><div id="approvals"><span class="empty">暂无待决审批</span></div>
+  <div class="col center">
+    <section id="editorPane" aria-label="代码编辑器">
+      <div class="pane-head">
+        <h2>代码编辑器 <span id="editorStatus" class="meta"></span></h2>
+        <div class="row tools"><button id="btnSave" type="button">保存 (Ctrl+S)</button><button id="btnSendToChat" type="button">发送给助手</button></div>
+      </div>
+      <div id="tabs" class="tabs"></div>
+      <div id="editorEmpty" class="editor-empty">从左侧文件树选择文件开始编辑；Ctrl+S 保存，Tab 插入缩进。</div>
+      <div id="editorSurface" class="editor-surface" style="display:none">
+        <pre id="gutter" class="gutter" aria-hidden="true"></pre>
+        <div class="code-wrap">
+          <pre id="highlight" class="code-layer" aria-hidden="true"></pre>
+          <textarea id="codeArea" class="code-layer" spellcheck="false" wrap="off" aria-label="代码编辑区"></textarea>
+        </div>
+      </div>
+      <div id="editorBar" class="editor-bar"><span id="editorPos">未打开文件</span><span id="editorInfo">UTF-8 · 工作区沙箱</span></div>
+    </section>
+    <section id="activityPane" aria-label="会话事件与审批">
+      <h2>会话事件 / 审计 <span id="selected" class="muted"></span></h2>
+      <div id="events" class="log"><span class="empty">选择一个任务查看事件流</span></div>
+      <h2 style="margin-top:14px">待决审批</h2><div id="approvals"><span class="empty">暂无待决审批</span></div>
+    </section>
   </div>
 </div>
 <aside id="assistant" data-mode="normal" aria-label="对话助手">
@@ -585,7 +715,7 @@ const MODES = {
   ask:    {label:'问答模式', hint:'仅基于对话与项目规则答疑，不调用任何工具。'}
 };
 let selected = null, cursor = 0, mode = localStorage.getItem('nexus.assistant.mode') || 'normal', lastChatSig = '';
-const sessionModes = {};
+const sessionModes = {}, lastStatus = {};
 if(!MODES[mode]) mode = 'normal';
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function setMode(m){
@@ -612,17 +742,178 @@ async function api(path, opts){
   if(token) h['Authorization'] = 'Bearer ' + token;
   return fetch(path, Object.assign({}, opts, {headers:h})).then(r => r.json().catch(()=>({})));
 }
-async function refreshDoctor(){const d = await api('/api/doctor'); $('doctor').textContent = `v${d.version} · schema v${d.schema_version} · gate=${d.gate} · ${d.provider_ready?'provider ready':'provider unavailable'}`;}
+async function refreshDoctor(){const d = await api('/api/doctor'); $('doctor').textContent = `v${d.version} · schema v${d.schema_version} · gate=${d.gate} · ${d.code_editor?'editor on':'editor off'} · ${d.provider_ready?'provider ready':'provider unavailable'}`;}
 async function refreshMe(){
   const token = $('token').value.trim();
   if(!token){$('me').textContent='';return;}
   const d = await api('/api/me');
   $('me').textContent = d.tenant ? `${d.tenant.name} (${d.principal.role}) · 今日会话 ${d.usage_today.sessions}/${d.quota.max_sessions_per_day} · token ${d.usage_today.tokens_in+d.usage_today.tokens_out}/${d.quota.max_tokens_per_day}` : (d.error || '');
 }
+
+/* ========== 内置代码编辑器 ========== */
+const KEYWORDS = {
+  rust: 'fn let mut pub struct enum impl trait for if else match while loop return use mod crate self super async await const static type dyn where break continue move ref unsafe true false Ok Err Some None'.split(' '),
+  python: 'def class import from if elif else for while return try except finally with as pass break continue lambda yield True False None and or not in is global nonlocal assert async await'.split(' '),
+  javascript: 'const let var function class import from export default if else for while return try catch finally throw new async await typeof instanceof true false null undefined this switch case break continue'.split(' '),
+  json: 'true false null'.split(' '),
+  toml: 'true false'.split(' '),
+  sql: 'SELECT FROM WHERE INSERT INTO UPDATE DELETE CREATE TABLE DROP ALTER JOIN ON GROUP ORDER BY LIMIT VALUES true false NULL'.split(' '),
+  shell: 'if then else fi for in do done function return export set echo true false'.split(' '),
+  yaml: 'true false null yes no'.split(' '),
+  generic: 'if else for while return function class const let var true false null'.split(' ')
+};
+const editor = {tabs:[], active:null, dirty:{}, collapsed:new Set(), tree:[], status:''};
+function langOf(path){
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  const map = {rs:'rust',py:'python',js:'javascript',mjs:'javascript',cjs:'javascript',jsx:'typescript',ts:'typescript',tsx:'typescript',json:'json',toml:'toml',md:'markdown',markdown:'markdown',html:'html',htm:'html',css:'css',scss:'css',sql:'sql',sh:'shell',bash:'shell',ps1:'shell',cmd:'shell',bat:'shell',yaml:'yaml',yml:'yaml',go:'go',java:'java',c:'c',h:'c',cpp:'cpp',cc:'cpp',hpp:'cpp',cs:'csharp',xml:'xml'};
+  return map[ext] || 'text';
+}
+function tokenRegex(lang){
+  const cmt = ['python','shell','yaml','toml'].includes(lang) ? '#[^\\n]*' : '\\/\\/[^\\n]*';
+  return new RegExp('(' + cmt + ')|("(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|`(?:\\\\.|[^`\\\\])*`)|(\\b\\d+(?:\\.\\d+)?\\b)|(\\b[A-Za-z_][A-Za-z0-9_]*\\b)', 'g');
+}
+function highlight(code, lang){
+  const kws = new Set(KEYWORDS[lang] || KEYWORDS.generic);
+  const re = tokenRegex(lang);
+  let out = '', last = 0, m;
+  while((m = re.exec(code)) !== null){
+    out += esc(code.slice(last, m.index));
+    let cls = '';
+    if(m[1]) cls = 'tok-comment';
+    else if(m[2]) cls = 'tok-str';
+    else if(m[3]) cls = 'tok-num';
+    else if(kws.has(m[4])) cls = 'tok-kw';
+    const text = esc(m[0]);
+    out += cls ? '<span class="' + cls + '">' + text + '</span>' : text;
+    last = re.lastIndex;
+  }
+  return out + esc(code.slice(last)) + '\n';
+}
+function baseName(path){const p = path.split('/');return p[p.length-1];}
+function activeTab(){return editor.tabs.find(t => t.path === editor.active) || null;}
+function renderEditor(){
+  $('tabs').innerHTML = editor.tabs.map(t => `<button type="button" class="tab ${t.path===editor.active?'active':''} ${editor.dirty[t.path]?'dirty':''}" onclick="openFile('${esc(t.path).replace(/'/g, '&#39;')}')">${esc(baseName(t.path))}</button>`).join('');
+  const tab = activeTab();
+  $('editorEmpty').style.display = tab ? 'none' : 'flex';
+  $('editorSurface').style.display = tab ? 'flex' : 'none';
+  if(!tab){$('editorPos').textContent='未打开文件';$('editorInfo').textContent='UTF-8 · 工作区沙箱';$('editorStatus').textContent='';return;}
+  const code = $('codeArea').value;
+  const lines = code.split('\n').length;
+  $('gutter').textContent = Array.from({length:lines}, (_,i) => i+1).join('\n');
+  $('highlight').innerHTML = highlight(code, langOf(tab.path));
+  $('editorPos').textContent = `${tab.path} · ${lines} 行 · ${code.length} 字符`;
+  $('editorInfo').textContent = `${langOf(tab.path)} · UTF-8 · ${editor.dirty[tab.path] ? '未保存 ●' : '已保存'} · ${editor.status || '工作区沙箱'}`;
+  $('editorStatus').textContent = `[${langOf(tab.path)}] ${tab.path}${editor.dirty[tab.path] ? ' ●' : ''}`;
+  syncScroll();
+}
+function syncScroll(){$('highlight').scrollTop = $('codeArea').scrollTop;$('highlight').scrollLeft = $('codeArea').scrollLeft;$('gutter').scrollTop = $('codeArea').scrollTop;}
+async function openFile(path){
+  if(!path) return;
+  const existing = editor.tabs.find(t => t.path === path);
+  if(existing && editor.active === path && $('codeArea').value === existing.content) return;
+  const d = await api('/api/files/content?path=' + encodeURIComponent(path));
+  if(!d || typeof d.content !== 'string'){editor.status = d && d.error ? d.error : '读取失败';renderEditor();return;}
+  if(!existing) editor.tabs.push({path, content:d.content});
+  else existing.content = d.content;
+  if(editor.active && editor.active !== path && !editor.dirty[editor.active]){
+    const prev = editor.tabs.find(t => t.path === editor.active);
+    if(prev) prev.content = $('codeArea').value;
+  }
+  editor.active = path;
+  $('codeArea').value = d.content;
+  editor.dirty[path] = false;
+  editor.status = '';
+  renderTree(); renderEditor();
+}
+async function refreshTree(){
+  const d = await api('/api/files');
+  editor.tree = Array.isArray(d) ? d : [];
+  renderTree();
+}
+function renderTree(){
+  const rows = [];
+  for(const e of editor.tree){
+    const parts = e.path.split('/');
+    if(parts.slice(0,-1).some((_,i) => editor.collapsed.has(parts.slice(0,i+1).join('/')))) continue;
+    const indent = (parts.length - 1) * 12;
+    const cls = 'tree-row ' + (e.dir ? 'dir' : 'file') + (e.path === editor.active ? ' active' : '');
+    const label = e.dir ? (editor.collapsed.has(e.path) ? '▸ ' : '▾ ') + esc(e.name) : esc(e.name);
+    const right = e.dir ? '' : `<span class="sz">${e.size || 0}</span>`;
+    rows.push(`<div class="${cls}" style="padding-left:${6+indent}px" onclick="${e.dir ? 'toggleDir' : 'openFile'}(${JSON.stringify(e.path).replace(/"/g, '&quot;')})">${label}${right}</div>`);
+  }
+  $('fileTree').innerHTML = rows.length ? rows.join('') : '<span class="empty">工作区暂无可编辑文件</span>';
+}
+function toggleDir(path){if(editor.collapsed.has(path)) editor.collapsed.delete(path);else editor.collapsed.add(path);renderTree();}
+async function saveActive(){
+  const tab = activeTab();
+  if(!tab) return;
+  const content = $('codeArea').value;
+  const d = await api('/api/files/content', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:tab.path,content})});
+  if(d && d.error){editor.status = d.error;renderEditor();return;}
+  tab.content = content; editor.dirty[tab.path] = false; editor.status = '已保存';
+  renderEditor(); refreshTree();
+}
+async function newFile(){
+  const path = prompt('新建文件（相对工作区路径，例如 src/demo.py）：');
+  if(!path) return;
+  const d = await api('/api/files/new', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path,content:''})});
+  if(d && d.error){editor.status = d.error;renderEditor();return;}
+  editor.status = '已创建'; await refreshTree(); await openFile(d.path);
+}
+function sendToChat(){
+  const tab = activeTab();
+  if(!tab){$('modeHint').textContent='请先打开一个文件';return;}
+  const snippet = $('codeArea').value;
+  const fence = String.fromCharCode(96).repeat(3);
+  const text = '参考文件 ' + tab.path + '：\n' + fence + langOf(tab.path) + '\n' + snippet + '\n' + fence + '\n请基于此继续工作：';
+  $('chatInput').value = text;
+  $('chatInput').focus();
+  $('modeHint').textContent = '已插入文件 ' + tab.path + ' 的内容，可直接发送到助手';
+}
+async function refreshAfterSession(){
+  await refreshTree();
+  for(const tab of editor.tabs){
+    if(editor.dirty[tab.path]) continue;
+    const d = await api('/api/files/content?path=' + encodeURIComponent(tab.path));
+    if(d && typeof d.content === 'string' && d.content !== tab.content){
+      tab.content = d.content;
+      if(editor.active === tab.path) $('codeArea').value = d.content;
+    }
+  }
+  renderEditor();
+}
+$('codeArea').addEventListener('input', () => {
+  const tab = activeTab(); if(!tab) return;
+  editor.dirty[tab.path] = $('codeArea').value !== tab.content;
+  renderEditor();
+});
+$('codeArea').addEventListener('scroll', syncScroll);
+$('codeArea').addEventListener('keydown', e => {
+  if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's'){e.preventDefault();saveActive();return;}
+  if(e.key === 'Tab'){
+    e.preventDefault();
+    const el = $('codeArea'), start = el.selectionStart, end = el.selectionEnd;
+    el.value = el.value.slice(0,start) + '    ' + el.value.slice(end);
+    el.selectionStart = el.selectionEnd = start + 4;
+    el.dispatchEvent(new Event('input'));
+  }
+});
+$('btnSave').addEventListener('click', saveActive);
+$('btnNewFile').addEventListener('click', newFile);
+$('btnRefreshTree').addEventListener('click', refreshTree);
+$('btnSendToChat').addEventListener('click', sendToChat);
+
+/* ========== 任务工作台与对话助手 ========== */
 async function refreshSessions(){
   const d = await api('/api/sessions?limit=100');
   const items = Array.isArray(d) ? d : [];
   if(!selected && items.length) selected = items[0].id;
+  let finished = false;
+  for(const s of items){
+    if(lastStatus[s.id] === 'running' && s.status !== 'running') finished = true;
+    lastStatus[s.id] = s.status;
+  }
+  if(finished) refreshAfterSession();
   $('sessions').innerHTML = items.length ? items.map(s => `<div class="item ${s.id===selected?'active':''}" onclick="select('${esc(s.id)}')">
     <div><span class="badge ${esc(s.status)}">${esc(s.status)}</span> <b>${esc(s.id)}</b></div>
     <div class="meta">${esc(s.goal)}</div>
@@ -708,10 +999,11 @@ $('chatForm').addEventListener('submit', async e => {
 $('chatInput').addEventListener('keydown', e => {
   if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); $('chatForm').requestSubmit(); }
 });
-$('token').addEventListener('change', ()=>{selected=null;lastChatSig='';refreshMe();refreshSessions();refreshApprovals();});
+$('token').addEventListener('change', ()=>{selected=null;lastChatSig='';refreshMe();refreshSessions();refreshApprovals();refreshTree();});
 setMode(mode);
-refreshDoctor(); refreshMe(); refreshSessions(); refreshApprovals(); refreshChat();
+refreshDoctor(); refreshMe(); refreshSessions(); refreshApprovals(); refreshChat(); refreshTree();
 setInterval(()=>{refreshSessions();refreshEvents();refreshChat();refreshApprovals();}, 1200);
 </script>
 </body>
-</html>"#;
+</html>
+"#;

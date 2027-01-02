@@ -749,6 +749,9 @@ fn cmd_doctor(args: &[String]) -> i32 {
         "config_ok": config_ok,
         "store_ok": store_ok,
         "provider_ready": ready,
+        "assistant_modes": ["normal", "plan", "ask"],
+        "code_editor": true,
+        "editor_max_file_bytes": crate::editor::MAX_FILE_BYTES,
         "privacy": format!("{:?}", options.privacy).to_lowercase(),
         "shell_whitelist": options.shell_whitelist,
     }));

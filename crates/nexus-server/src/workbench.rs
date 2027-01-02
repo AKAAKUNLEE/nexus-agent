@@ -4,6 +4,7 @@
 //! 不引入任务卡、子任务或依赖图；所有形态都调用同一个 [`TerminalLoop`]。
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,6 +20,7 @@ use nexus_store::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::editor::EditorService;
 use crate::engine::Engine;
 
 /// 对话助手模式：普通 / 计划 / 问答。
@@ -157,19 +159,37 @@ fn default_actor() -> String {
 
 pub struct Workbench {
     engine: Arc<Engine>,
+    editor: Arc<EditorService>,
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
 impl Workbench {
     pub fn new(engine: Arc<Engine>) -> Self {
+        let editor = Arc::new(
+            EditorService::new(
+                &engine.options.workspace_root,
+                &engine.options.db_path,
+            )
+            .unwrap_or_else(|_| {
+                // 路径不可用时退回当前目录；编辑器 API 会返回明确错误而非启动失败。
+                EditorService::new(Path::new("."), &engine.options.db_path)
+                    .expect("editor fallback root")
+            }),
+        );
         Self {
             engine,
+            editor,
             active: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
+    }
+
+    /// 内置代码编辑器后端（与自主循环共用路径沙箱）。
+    pub fn editor(&self) -> &Arc<EditorService> {
+        &self.editor
     }
 
     /// 启动后台自主循环，返回初始会话行；重复 session_id 覆盖旧记录。

@@ -2,7 +2,8 @@
 //!
 //! IDE 插件通过 `nexus-server ide --gate channel` 启动本桥，获得：
 //! - 工作区/能力握手（`initialize`）与 workspace 一致性校验（沙箱不随消息漂移）；
-//! - 编辑器上下文注入（`editor/context`：当前文件、选区、诊断）；
+//! - 编辑器上下文注入（`editor/context`：当前文件、选区、诊断）与文件读写
+//!   （`editor/list|content|save|create`，与 Web 工作台共用同一路径沙箱）；
 //! - 会话启动/状态/取消/事件/审计（与 CLI / MCP / Web 同一 [`Workbench`] 与 [`TerminalLoop`]）；
 //! - 审批上行通知 `notifications/approval_request` 与宿主答复 `approval/decide`；
 //! - 事件流上行通知 `notifications/ide_event`，由轮询只追加审计实现，不引入新协议层。
@@ -211,6 +212,7 @@ pub fn dispatch(
                         "eventNotifications": true,
                         "verification": true,
                         "assistantModes": ["normal", "plan", "ask"],
+                        "codeEditor": true,
                     },
                 }))
             }
@@ -231,6 +233,35 @@ pub fn dispatch(
                 diagnostics,
             });
             Ok(json!({"stored": true}))
+        }
+        // 内置代码编辑器：与 Web 工作台共用 EditorService 与路径沙箱。
+        "editor/list" => wb
+            .editor()
+            .list()
+            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+            .map_err(|e| (-32004, e)),
+        "editor/content" => {
+            let path = params["path"].as_str().unwrap_or("");
+            wb.editor()
+                .read(path)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+                .map_err(|e| (-32602, e))
+        }
+        "editor/save" => {
+            let path = params["path"].as_str().unwrap_or("");
+            let content = params["content"].as_str().unwrap_or("");
+            wb.editor()
+                .save(path, content, Some("ide"), &wb.engine().store)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+                .map_err(|e| (-32602, e))
+        }
+        "editor/create" => {
+            let path = params["path"].as_str().unwrap_or("");
+            let content = params["content"].as_str().unwrap_or("");
+            wb.editor()
+                .create(path, content, Some("ide"), &wb.engine().store)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+                .map_err(|e| (-32602, e))
         }
         "session/start" => {
             let mut goal = params["goal"].as_str().unwrap_or("").trim().to_owned();

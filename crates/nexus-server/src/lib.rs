@@ -2,12 +2,14 @@
 //! 唯一入口是 [`engine::Engine`] 装配的终端自主循环内核。
 
 pub mod cli;
+pub mod editor;
 pub mod engine;
 pub mod ide;
 pub mod mcp;
 pub mod web;
 pub mod workbench;
 
+pub use editor::{EditorService, FileContent, FileEntry};
 pub use engine::{Engine, EngineOptions, GateChoice};
 pub use workbench::{AssistantMode, StartRequest, Workbench};
 
