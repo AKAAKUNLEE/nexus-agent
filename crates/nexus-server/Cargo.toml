@@ -1,7 +1,11 @@
 [package]
 name = "nexus-server"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
+
+[[bin]]
+name = "NexusAgent"
+path = "src/bin/nexus-app.rs"
 
 [dependencies]
 nexus-model = { path = "../nexus-model" }

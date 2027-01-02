@@ -3,6 +3,7 @@
 //! 由 `scripts/build-release.py` 在生成便携包后注入 `assets/payload.zip` 再编译；
 //! 默认安装到 `%LOCALAPPDATA%\NexusAgent`，可用 `NEXUS_INSTALL_DIR` 或首个位置参数覆盖。
 //! 只接受 ZIP stored（method=0）条目并校验 CRC32，拒绝绝对路径与 `..` 越界。
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::env;
 use std::fs;
@@ -23,16 +24,41 @@ fn main() {
     };
     match install(PAYLOAD, &target) {
         Ok(count) => {
-            println!("NexusAgent installed to {}", target.display());
-            println!("  extracted {count} file(s)");
-            println!("  run: \"{}\"", target.join("NexusAgent.cmd").display());
+            let msg = format!(
+                "NexusAgent 已安装到 {}\n解压 {count} 个文件。\n双击 NexusAgent.exe 直接打开工作台（无控制台窗口）。",
+                target.display()
+            );
+            println!("{msg}");
+            alert(&msg);
         }
         Err(err) => {
-            eprintln!("install failed: {err}");
+            let msg = format!("install failed: {err}");
+            eprintln!("{msg}");
+            alert(&msg);
             std::process::exit(1);
         }
     }
 }
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, u_type: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn alert(message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+    let caption: Vec<u16> = OsStr::new("NexusAgent Setup").encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(0, wide.as_ptr(), caption.as_ptr(), 0x40);
+    }
+}
+
+#[cfg(not(windows))]
+fn alert(_message: &str) {}
 
 fn install(zip: &[u8], target: &Path) -> Result<usize, String> {
     let eocd = find_eocd(zip).ok_or("invalid payload: ZIP end-of-central-directory not found")?;

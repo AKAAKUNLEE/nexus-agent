@@ -2,7 +2,7 @@
   "name": "nexus-agent-ide",
   "displayName": "NexusAgent Native Bridge",
   "description": "TRAE / VS Code 原生集成：编辑器上下文注入、沙箱文件编辑、终端自主循环、跨端审批与验证证据流",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "publisher": "AKAAKUNLEE",
   "engines": { "vscode": "^1.80.0" },
   "categories": ["Other"],

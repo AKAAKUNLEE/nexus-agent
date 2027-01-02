@@ -213,6 +213,8 @@ pub fn dispatch(
                         "verification": true,
                         "assistantModes": ["normal", "plan", "ask"],
                         "codeEditor": true,
+                        "embeddedTerminals": true,
+                        "compact": wb.engine().options.compact,
                     },
                 }))
             }
@@ -263,6 +265,29 @@ pub fn dispatch(
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
                 .map_err(|e| (-32602, e))
         }
+        // 内嵌多终端：与 Web 工作台共用 TerminalManager 与命令白名单。
+        "terminal/list" => Ok(json!({
+            "items": wb.terminal().list(),
+            "shells": crate::terminal::SHELLS,
+            "compact": wb.terminal().compact(),
+        })),
+        "terminal/open" => wb
+            .terminal()
+            .open(params["shell"].as_str())
+            .map_err(|e| (-32602, e)),
+        "terminal/exec" => wb
+            .terminal()
+            .exec(
+                params["terminalId"].as_str().unwrap_or(""),
+                params["command"].as_str().unwrap_or(""),
+                &wb.engine().store,
+                Some("ide"),
+            )
+            .map_err(|e| (-32602, e)),
+        "terminal/close" => match wb.terminal().close(params["terminalId"].as_str().unwrap_or("")) {
+            true => Ok(json!({"closed": true})),
+            false => Err((-32602, "terminal not found".into())),
+        },
         "session/start" => {
             let mut goal = params["goal"].as_str().unwrap_or("").trim().to_owned();
             let ctx = bridge.context_prompt();

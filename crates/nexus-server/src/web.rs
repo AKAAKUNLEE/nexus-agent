@@ -190,7 +190,7 @@ fn route(
     match (method, segments.as_slice()) {
         ("GET", ["api", "doctor"]) => ok_json(wb.doctor()),
         // 内置代码编辑器：与内核共用路径沙箱，写操作写只追加审计。
-        ("GET", ["api", "files"]) => editor_result(
+        ("GET", ["api", "files"]) => bad_result(
             wb.editor()
                 .list()
                 .map(|v| serde_json::to_value(v).unwrap()),
@@ -199,7 +199,7 @@ fn route(
             let path = query_param(query, "path")
                 .map(url_decode)
                 .unwrap_or_default();
-            editor_result(
+            bad_result(
                 wb.editor()
                     .read(&path)
                     .map(|v| serde_json::to_value(v).unwrap()),
@@ -212,7 +212,7 @@ fn route(
             };
             let path = v["path"].as_str().unwrap_or("");
             let content = v["content"].as_str().unwrap_or("");
-            editor_result(
+            bad_result(
                 wb.editor()
                     .save(path, content, Some(&actor), store)
                     .map(|v| serde_json::to_value(v).unwrap()),
@@ -225,11 +225,66 @@ fn route(
             };
             let path = v["path"].as_str().unwrap_or("");
             let content = v["content"].as_str().unwrap_or("");
-            editor_result(
+            bad_result(
                 wb.editor()
                     .create(path, content, Some(&actor), store)
                     .map(|v| serde_json::to_value(v).unwrap()),
             )
+        }
+        // 内嵌多终端：与内核共用命令白名单、路径沙箱与只追加审计。
+        ("GET", ["api", "terminals"]) => ok_json(json!({
+            "items": wb.terminal().list(),
+            "shells": crate::terminal::SHELLS,
+            "compact": wb.terminal().compact(),
+            "max_terminals": wb.terminal().max_terminals(),
+        })),
+        ("POST", ["api", "terminals", "compact"]) => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            let compact = v["compact"].as_bool().unwrap_or(false);
+            wb.terminal().set_compact(compact);
+            ok_json(json!({"compact": compact, "max_terminals": wb.terminal().max_terminals()}))
+        }
+        ("POST", ["api", "terminals", "open"]) => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            bad_result(wb.terminal().open(v["shell"].as_str()))
+        }
+        ("POST", ["api", "terminals", id, "shell"]) => {
+            let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            bad_result(wb.terminal().switch_shell(id, v["shell"].as_str().unwrap_or("")))
+        }
+        ("POST", ["api", "terminals", id, "close"]) => {
+            ok_json(json!({"closed": wb.terminal().close(id)}))
+        }
+        ("POST", ["api", "terminals", id, "exec"]) => {
+            let v: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return bad_request(e.to_string()),
+            };
+            let command = v["command"].as_str().unwrap_or("");
+            let shell = wb
+                .terminal()
+                .get(id)
+                .ok()
+                .and_then(|s| s["shell"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if shell == "nexus" {
+                let cmd = command.trim();
+                if cmd.len() >= 4 && cmd[..4].eq_ignore_ascii_case("run ") && !cmd[4..].trim().is_empty() {
+                    let goal = cmd[4..].trim();
+                    let (stdout, stderr, exit_code) = match wb.start(StartRequest::new(goal, "terminal")) {
+                        Ok(s) => (
+                            format!("已启动自主循环会话 {}，可在任务列表与右侧助手查看事件流。\n", s.id),
+                            String::new(),
+                            0,
+                        ),
+                        Err(e) => (String::new(), format!("{e}\n"), -1),
+                    };
+                    return bad_result(wb.terminal().record(
+                        id, command, &stdout, &stderr, exit_code, false, store, Some(&actor),
+                    ));
+                }
+            }
+            bad_result(wb.terminal().exec(id, command, store, Some(&actor)))
         }
         ("GET", ["api", "me"]) => {
             let p = match &principal {
@@ -570,7 +625,7 @@ fn ok_json(value: Value) -> (u16, &'static str, Vec<u8>) {
     (200, "application/json; charset=utf-8", value.to_string().into_bytes())
 }
 
-fn editor_result(result: Result<Value, String>) -> (u16, &'static str, Vec<u8>) {
+fn bad_result(result: Result<Value, String>) -> (u16, &'static str, Vec<u8>) {
     match result {
         Ok(v) => ok_json(v),
         Err(e) => bad_request(e),
@@ -631,8 +686,15 @@ button.mode.active{background:var(--accent);border-color:var(--accent);color:#ff
 .badge.done{color:var(--ok)}.badge.running{color:var(--accent)}.badge.failed{color:var(--err)}.badge.cancelled{color:var(--warn)}
 .log{font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word;background:#10131b;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto;flex:1;min-height:90px}
 .empty{color:var(--muted)}
-#editorPane{display:flex;flex-direction:column;flex:1 1 62%;min-height:260px;padding:12px 14px;border-bottom:1px solid var(--line)}
-#activityPane{flex:0 1 38%;min-height:150px;overflow:auto;padding:12px 14px}
+#editorPane{display:flex;flex-direction:column;flex:1 1 40%;min-height:220px;padding:12px 14px;border-bottom:1px solid var(--line)}
+#terminalPane{display:flex;flex-direction:column;flex:1 1 40%;min-height:180px;padding:10px 14px;border-bottom:1px solid var(--line)}
+#activityPane{flex:0 1 20%;min-height:120px;overflow:auto;padding:10px 14px}
+body.compact #editorPane{min-height:180px}body.compact #terminalPane{min-height:140px}body.compact .log{font-size:11px;line-height:1.35}body.compact .pane-head{margin-bottom:5px}body.compact .main{grid-template-columns:220px minmax(0,1fr)}
+.term-out{font:12px/1.45 ui-monospace,Consolas,monospace;color:#c9d4ea;background:#0b0e14;border:1px solid var(--line);border-radius:8px;padding:8px 10px;overflow:auto;flex:1;min-height:70px}
+.term-composer{display:flex;align-items:center;gap:8px;margin-top:6px}
+#termPrompt{flex:0 0 auto;font:12px/1.4 ui-monospace,Consolas,monospace;color:var(--ok);white-space:nowrap}
+#termInput{flex:1;font:12.5px/1.4 ui-monospace,Consolas,monospace}
+select{font:inherit;color:var(--text);background:#10131b;border:1px solid var(--line);border-radius:6px;padding:5px 8px;font-size:12px}
 .pane-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
 .pane-head h2{margin:0}.tools{flex:0 0 auto;gap:6px}.tools>*{flex:0 0 auto;font-size:12px;padding:5px 9px}
 .tree-toolbar{display:flex;gap:6px;margin:6px 0}.tree-toolbar button{font-size:12px;padding:4px 8px;flex:1}
@@ -655,11 +717,11 @@ button.tab.dirty::after{content:' ●';color:var(--warn)}
 #codeArea::selection{background:#2c4a80}
 .tok-comment{color:#6b7690;font-style:italic}.tok-str{color:#a5e075}.tok-num{color:#ffb454}.tok-kw{color:#7aa2ff;font-weight:600}
 .editor-bar{display:flex;justify-content:space-between;gap:8px;color:var(--muted);font-size:11px;padding-top:6px;flex-wrap:wrap}
-@media (max-width:860px){.main{grid-template-columns:1fr;margin-right:0;height:auto}.col{border-right:0;border-bottom:1px solid var(--line)}#editorPane{min-height:360px}#activityPane{min-height:220px}.tree{max-height:24vh}#assistant{position:static;width:auto;height:auto;border-left:0;border-top:1px solid var(--line)}.chat{max-height:50vh}.log{max-height:50vh}}
+@media (max-width:860px){.main{grid-template-columns:1fr;margin-right:0;height:auto}.col{border-right:0;border-bottom:1px solid var(--line)}#editorPane{min-height:360px}#terminalPane{min-height:260px}#activityPane{min-height:220px}body.compact .main{grid-template-columns:1fr}.tree{max-height:24vh}#assistant{position:static;width:auto;height:auto;border-left:0;border-top:1px solid var(--line)}.chat{max-height:50vh}.log{max-height:50vh}}
 </style>
 </head>
 <body>
-<header><div><b>NexusAgent Workbench</b><small id="doctor">loading doctor...</small></div><div class="head-right"><small>阶段三 · 内置代码编辑器 / IDE / 移动云端 / 企业级治理</small><input id="token" type="password" placeholder="Bearer token（多租户模式）" style="width:190px"></div></header>
+<header><div><b>NexusAgent Workbench</b><small id="doctor">loading doctor...</small></div><div class="head-right"><small>阶段三 · 内嵌多终端 / 代码编辑器 / IDE / 移动云端 / 企业级治理</small><input id="token" type="password" placeholder="Bearer token（多租户模式）" style="width:190px"></div></header>
 <div class="main">
   <div class="col">
     <div id="me" class="meta"></div>
@@ -684,6 +746,23 @@ button.tab.dirty::after{content:' ●';color:var(--warn)}
         </div>
       </div>
       <div id="editorBar" class="editor-bar"><span id="editorPos">未打开文件</span><span id="editorInfo">UTF-8 · 工作区沙箱</span></div>
+    </section>
+    <section id="terminalPane" aria-label="内嵌多终端">
+      <div class="pane-head">
+        <h2>内嵌终端 <span id="terminalStatus" class="meta"></span></h2>
+        <div class="row tools">
+          <select id="termShell" aria-label="终端类型"></select>
+          <button id="btnTermNew" type="button">新建终端</button>
+          <button id="btnTermClose" type="button">关闭</button>
+          <button id="btnCompact" type="button">低内存</button>
+        </div>
+      </div>
+      <div id="termTabs" class="tabs"></div>
+      <div id="termOutput" class="log term-out"><span class="empty">正在初始化终端…</span></div>
+      <form id="termForm" class="term-composer">
+        <span id="termPrompt">$ </span>
+        <input id="termInput" autocomplete="off" spellcheck="false" placeholder="输入命令，Enter 执行（help 查看内置命令）" aria-label="终端命令输入">
+      </form>
     </section>
     <section id="activityPane" aria-label="会话事件与审批">
       <h2>会话事件 / 审计 <span id="selected" class="muted"></span></h2>
@@ -742,7 +821,7 @@ async function api(path, opts){
   if(token) h['Authorization'] = 'Bearer ' + token;
   return fetch(path, Object.assign({}, opts, {headers:h})).then(r => r.json().catch(()=>({})));
 }
-async function refreshDoctor(){const d = await api('/api/doctor'); $('doctor').textContent = `v${d.version} · schema v${d.schema_version} · gate=${d.gate} · ${d.code_editor?'editor on':'editor off'} · ${d.provider_ready?'provider ready':'provider unavailable'}`;}
+async function refreshDoctor(){const d = await api('/api/doctor'); $('doctor').textContent = `v${d.version} · schema v${d.schema_version} · gate=${d.gate} · ${d.compact?'compact':'standard'} · ${d.code_editor?'editor on':'editor off'} · ${d.embedded_terminals?'terminals on':'terminals off'} · ${d.provider_ready?'provider ready':'provider unavailable'}`;}
 async function refreshMe(){
   const token = $('token').value.trim();
   if(!token){$('me').textContent='';return;}
@@ -903,6 +982,89 @@ $('btnNewFile').addEventListener('click', newFile);
 $('btnRefreshTree').addEventListener('click', refreshTree);
 $('btnSendToChat').addEventListener('click', sendToChat);
 
+/* ========== 内嵌多终端 ========== */
+const term = {items:[], active:null, shells:[], compact:false, max:8, lastOutput:'', opening:false};
+function activeTerm(){return term.items.find(t => t.id === term.active) || null;}
+function renderTerminals(){
+  $('termTabs').innerHTML = term.items.map(t => `<button type="button" class="tab ${t.id===term.active?'active':''}" onclick="selectTerm('${esc(t.id)}')">${esc(t.id)} · ${esc(t.shell)}</button>`).join('');
+  const t = activeTerm();
+  if(!t){$('termOutput').innerHTML='<span class="empty">暂无终端，点击「新建终端」</span>';$('termPrompt').textContent='$ ';return;}
+  if(term.lastOutput !== t.output){
+    term.lastOutput = t.output;
+    $('termOutput').textContent = t.output || '';
+    $('termOutput').scrollTop = $('termOutput').scrollHeight;
+  }
+  $('termPrompt').textContent = `[${t.shell}] ${t.cwd || '.'}$ `;
+  $('termShell').value = t.shell;
+  $('terminalStatus').textContent = `${term.items.length}/${term.max} · ${term.compact?'低内存':'标准'}`;
+  $('btnCompact').classList.toggle('primary', term.compact);
+  $('btnCompact').textContent = term.compact ? '低内存 · 开' : '低内存';
+}
+async function refreshTerminals(){
+  const d = await api('/api/terminals');
+  if(!d || !Array.isArray(d.items)) return;
+  term.items = d.items;
+  term.shells = d.shells || ['powershell','cmd','bash','python','nexus'];
+  term.compact = !!d.compact;
+  term.max = d.max_terminals || 8;
+  document.body.classList.toggle('compact', term.compact);
+  const sel = $('termShell');
+  if(!sel.options.length){
+    sel.innerHTML = term.shells.map(s => '<option value="' + esc(s) + '">' + esc(s) + '</option>').join('');
+    sel.value = localStorage.getItem('nexus.terminal.shell') || term.shells[0];
+  }
+  if(!term.items.length && !term.opening){
+    term.opening = true;
+    await api('/api/terminals/open', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({shell:sel.value})});
+    term.opening = false;
+    return refreshTerminals();
+  }
+  if(term.active && !term.items.some(t => t.id === term.active)) term.active = null;
+  if(!term.active && term.items.length){term.active = term.items[0].id;term.lastOutput='';}
+  renderTerminals();
+}
+function selectTerm(id){term.active=id;term.lastOutput='';renderTerminals();$('termInput').focus();}
+async function newTerminal(){
+  const shell = $('termShell').value;
+  localStorage.setItem('nexus.terminal.shell', shell);
+  const d = await api('/api/terminals/open', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({shell})});
+  if(d && d.error){$('terminalStatus').textContent=d.error;return;}
+  term.active = d.id;term.lastOutput='';await refreshTerminals();$('termInput').focus();
+}
+async function closeTerminal(){
+  if(!term.active) return;
+  await api('/api/terminals/' + encodeURIComponent(term.active) + '/close', {method:'POST'});
+  term.active=null;term.lastOutput='';await refreshTerminals();
+}
+async function switchShell(){
+  if(!term.active) return;
+  const shell = $('termShell').value;
+  localStorage.setItem('nexus.terminal.shell', shell);
+  const d = await api('/api/terminals/' + encodeURIComponent(term.active) + '/shell', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({shell})});
+  if(d && d.error){$('terminalStatus').textContent=d.error;return;}
+  await refreshTerminals();$('termInput').focus();
+}
+async function toggleCompact(){
+  const next = !term.compact;
+  await api('/api/terminals/compact', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({compact:next})});
+  localStorage.setItem('nexus.compact', next ? '1' : '0');
+  await refreshTerminals();
+}
+$('termForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  if(!term.active) return;
+  const command = $('termInput').value.trim();
+  if(!command) return;
+  $('termInput').value='';
+  const d = await api('/api/terminals/' + encodeURIComponent(term.active) + '/exec', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command})});
+  if(d && d.error){$('termOutput').textContent = (term.lastOutput || '') + '$ ' + command + '\n' + d.error + '\n';term.lastOutput='';return;}
+  await refreshTerminals();
+});
+$('btnTermNew').addEventListener('click', newTerminal);
+$('btnTermClose').addEventListener('click', closeTerminal);
+$('btnCompact').addEventListener('click', toggleCompact);
+$('termShell').addEventListener('change', switchShell);
+
 /* ========== 任务工作台与对话助手 ========== */
 async function refreshSessions(){
   const d = await api('/api/sessions?limit=100');
@@ -929,7 +1091,7 @@ async function select(id){
 }
 async function refreshEvents(){
   if(!selected){return;}
-  const d = await api(`/api/events/stream?session_id=${encodeURIComponent(selected)}&after_seq=${cursor}&limit=200`);
+  const d = await api(`/api/events/stream?session_id=${encodeURIComponent(selected)}&after_seq=${cursor}&limit=${document.body.classList.contains('compact') ? 60 : 200}`);
   if(d && d.length){
     cursor = d[d.length-1].seq;
     const box = $('events');
@@ -1002,7 +1164,18 @@ $('chatInput').addEventListener('keydown', e => {
 $('token').addEventListener('change', ()=>{selected=null;lastChatSig='';refreshMe();refreshSessions();refreshApprovals();refreshTree();});
 setMode(mode);
 refreshDoctor(); refreshMe(); refreshSessions(); refreshApprovals(); refreshChat(); refreshTree();
-setInterval(()=>{refreshSessions();refreshEvents();refreshChat();refreshApprovals();}, 1200);
+(async () => {
+  const savedCompact = localStorage.getItem('nexus.compact') === '1';
+  await api('/api/terminals/compact', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({compact:savedCompact})});
+  await refreshTerminals();
+})();
+function schedulePoll(){
+  setTimeout(async () => {
+    await refreshSessions();await refreshEvents();await refreshChat();await refreshApprovals();await refreshTerminals();
+    schedulePoll();
+  }, document.body.classList.contains('compact') ? 2400 : 1200);
+}
+schedulePoll();
 </script>
 </body>
 </html>

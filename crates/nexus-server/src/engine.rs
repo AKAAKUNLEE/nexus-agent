@@ -68,6 +68,8 @@ pub struct EngineOptions {
     pub max_context_chars: usize,
     pub verify_timeout: Duration,
     pub approval_timeout: Duration,
+    /// 低内存紧凑模式：限制终端数、输出缓冲与上下文窗口，降低轮询频率。
+    pub compact: bool,
 }
 
 impl EngineOptions {
@@ -100,6 +102,9 @@ impl EngineOptions {
             max_context_chars: 32_000,
             verify_timeout: Duration::from_secs(600),
             approval_timeout: Duration::from_secs(300),
+            compact: std::env::var("NEXUS_COMPACT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+                .unwrap_or(false),
         }
     }
 }
@@ -209,6 +214,9 @@ impl Engine {
             "assistant_modes": ["normal", "plan", "ask"],
             "code_editor": true,
             "editor_max_file_bytes": crate::editor::MAX_FILE_BYTES,
+            "embedded_terminals": true,
+            "terminal_shells": crate::terminal::SHELLS,
+            "compact": self.options.compact,
             "gate": match self.options.gate {
                 GateChoice::Tty => "tty",
                 GateChoice::AutoApprove => "auto",

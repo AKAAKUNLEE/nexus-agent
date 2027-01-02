@@ -38,18 +38,27 @@ if not exist "%NEXUS_HOME%Config\\model.toml" (
 endlocal
 """
 README_TXT = """\
-NexusAgent — 终端自主循环内核 + 多形态工作台 + TRAE IDE 原生桥与企业级治理（阶段三）
+NexusAgent — 无黑窗可执行应用 + 内嵌多终端 + 代码编辑器 + 自主循环内核 + IDE 桥与企业级治理
 
-用法：
-  NexusAgent.cmd                       进入交互式终端
+快速开始：
+  双击 NexusAgent.exe              直接打开桌面工作台（无控制台小黑窗，默认低内存紧凑模式）
+  双击 NexusAgent-<ver>-x64-setup.exe   安装到 %LOCALAPPDATA%\\NexusAgent 后运行 NexusAgent.exe
+
+命令行入口（需要查看输出或接入 IDE/MCP 时使用）：
+  NexusAgent.cmd                       交互式终端（保留控制台）
   nexus-server.exe run --goal "任务"    单次自主循环
   nexus-server.exe serve --port 8765   本地 Web 任务工作台（移动端自适应）
-  nexus-server.exe desktop             桌面壳（浏览器 App 模式）
+  nexus-server.exe desktop --compact   桌面壳（浏览器 App 模式 + 低内存）
   nexus-server.exe mcp                 stdio MCP Server
   nexus-server.exe ide                 TRAE/VS Code 原生 stdio 桥（nexus-ide/1）
   nexus-server.exe serve --multi-tenant --host 0.0.0.0  云端多租户模式（Bearer 鉴权）
   nexus-server.exe tenant token quota backup restore compliance  企业级治理 CLI
-  nexus-server.exe doctor              检查模型配置与 provider
+  nexus-server.exe doctor              检查模型配置、多终端与 provider
+
+内嵌终端：工作台内可直接切换 PowerShell / CMD / Bash / Python / Nexus 五种终端；
+工作目录钉在工作区内，外部命令受白名单、60s 超时与输出上限约束，执行写只追加审计。
+低内存模式：--compact 或 NEXUS_COMPACT=1，限制终端数量、输出缓冲、历史与上下文窗口，
+并降低轮询频率；工作台内也可点击「低内存」即时切换。
 
 IDE 插件位于 ide\\trae-extension；将 nexusAgent.executablePath 指向本包 nexus-server.exe。
 首次使用请编辑 Config/model.toml 指向你的本地模型（或设置 NEXUS_CONFIG）。
@@ -57,6 +66,23 @@ IDE 插件位于 ide\\trae-extension；将 nexusAgent.executablePath 指向本�
 多形态外壳可用 --gate channel 把审批请求投递到 Web/MCP/IDE 工作台。
 数据与审计默认落在可执行文件同级 Data/nexus.db（NEXUS_DB 可覆盖）。
 """
+
+
+def pe_subsystem(path: Path) -> int:
+    """读取 PE OptionalHeader Subsystem：2=GUI（无控制台），3=CUI。"""
+    data = path.read_bytes()
+    if data[:2] != b"MZ":
+        raise RuntimeError(f"not a PE executable: {path}")
+    pe_off = int.from_bytes(data[0x3C:0x40], "little")
+    if data[pe_off:pe_off + 4] != b"PE\0\0":
+        raise RuntimeError(f"invalid PE signature: {path}")
+    opt_off = pe_off + 24
+    magic = int.from_bytes(data[opt_off:opt_off + 2], "little")
+    if magic not in (0x10B, 0x20B):
+        raise RuntimeError(f"unknown PE magic {magic:#x}: {path}")
+    # PE32 与 PE32+ 的 OptionalHeader.Subsystem 均在偏移 68。
+    subsystem_off = opt_off + 68
+    return int.from_bytes(data[subsystem_off:subsystem_off + 2], "little")
 
 
 def version() -> str:
@@ -106,11 +132,15 @@ def main() -> int:
 
     cargo(["build", "--release", "-p", "nexus-server"], kernel_target)
     kernel_exe = Path(kernel_target) / "release" / "nexus-server.exe"
-    if not kernel_exe.is_file():
-        raise FileNotFoundError(kernel_exe)
+    gui_exe = Path(kernel_target) / "release" / "NexusAgent.exe"
+    if not kernel_exe.is_file() or not gui_exe.is_file():
+        raise FileNotFoundError(f"nexus-server.exe / NexusAgent.exe missing in {kernel_target}/release")
+    if pe_subsystem(gui_exe) != 2:
+        raise RuntimeError("NexusAgent.exe is not a GUI subsystem binary (would show a console window)")
 
     (portable / "Config").mkdir(parents=True)
     shutil.copy2(kernel_exe, portable / "nexus-server.exe")
+    shutil.copy2(gui_exe, portable / "NexusAgent.exe")
     (portable / "NexusAgent.cmd").write_text(LAUNCHER_CMD, encoding="utf-8", newline="\r\n")
     (portable / "Config" / "model.toml").write_text(DEFAULT_MODEL_TOML, encoding="utf-8")
     (portable / "README.txt").write_text(README_TXT, encoding="utf-8")

@@ -78,6 +78,7 @@ const BOOL_FLAGS: &[&str] = &[
     "approve",
     "deny",
     "multi-tenant",
+    "compact",
 ];
 const DEFAULT_LIMIT: i64 = 200;
 const MAX_LIMIT: i64 = 2_000;
@@ -242,6 +243,11 @@ fn build_options(parsed: &Parsed) -> Result<EngineOptions, String> {
                 .map_err(|_| format!("invalid --approval-timeout: {raw}"))?
                 .clamp(1, 7200),
         );
+    }
+    if parsed.has("compact") {
+        options.compact = true;
+        options.max_context_chars = options.max_context_chars.min(16_000);
+        options.max_tool_rounds = options.max_tool_rounds.min(8);
     }
     Ok(options)
 }
@@ -752,6 +758,9 @@ fn cmd_doctor(args: &[String]) -> i32 {
         "assistant_modes": ["normal", "plan", "ask"],
         "code_editor": true,
         "editor_max_file_bytes": crate::editor::MAX_FILE_BYTES,
+        "embedded_terminals": true,
+        "terminal_shells": crate::terminal::SHELLS,
+        "compact": options.compact,
         "privacy": format!("{:?}", options.privacy).to_lowercase(),
         "shell_whitelist": options.shell_whitelist,
     }));
@@ -1210,7 +1219,7 @@ pub fn usage() {
          --gate tty|auto|deny|channel --yes --verify \"CMD ARGS\" --verify-timeout SECS\n  \
          --shell-allow \"cargo,python,git\" --max-tool-rounds N --approval-timeout SECS\n  \
          --budget-tokens N --budget-cost-micros N --session ID --resume --json\n  \
-         --no-open --multi-tenant (serve/desktop) --code CODE --actor NAME --reason TEXT\n  \
+         --no-open --multi-tenant --compact (低内存模式，serve/desktop) --code CODE --actor NAME --reason TEXT\n  \
          --tenant ID --token ID --role ROLE --path FILE --status active|suspended",
         crate::VERSION
     );

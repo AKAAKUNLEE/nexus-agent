@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::editor::EditorService;
 use crate::engine::Engine;
+use crate::terminal::TerminalManager;
 
 /// 对话助手模式：普通 / 计划 / 问答。
 ///
@@ -160,6 +161,7 @@ fn default_actor() -> String {
 pub struct Workbench {
     engine: Arc<Engine>,
     editor: Arc<EditorService>,
+    terminal: Arc<TerminalManager>,
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -176,9 +178,25 @@ impl Workbench {
                     .expect("editor fallback root")
             }),
         );
+        let terminal = Arc::new(
+            TerminalManager::new(
+                &engine.options.workspace_root,
+                engine.options.shell_whitelist.clone(),
+                engine.options.compact,
+            )
+            .unwrap_or_else(|_| {
+                TerminalManager::new(
+                    Path::new("."),
+                    engine.options.shell_whitelist.clone(),
+                    engine.options.compact,
+                )
+                .expect("terminal fallback root")
+            }),
+        );
         Self {
             engine,
             editor,
+            terminal,
             active: Mutex::new(HashMap::new()),
         }
     }
@@ -190,6 +208,11 @@ impl Workbench {
     /// 内置代码编辑器后端（与自主循环共用路径沙箱）。
     pub fn editor(&self) -> &Arc<EditorService> {
         &self.editor
+    }
+
+    /// 内嵌多终端后端（与自主循环共用命令白名单与路径沙箱）。
+    pub fn terminal(&self) -> &Arc<TerminalManager> {
+        &self.terminal
     }
 
     /// 启动后台自主循环，返回初始会话行；重复 session_id 覆盖旧记录。
